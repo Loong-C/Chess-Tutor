@@ -119,10 +119,16 @@ def build_fallback_commentary(fact: MoveFact, *, degraded: bool = True) -> MoveC
     else:
         loss_pct = abs(fact.mover_win_delta)
         headline = f"{prefix}：{mv_label} 让局面出现明显破绽（胜率损失约 {loss_pct:.1f}%），更稳妥的走法是 {fact.best_move_san}。"
+        opp_tactics = [t for t in fact.tactics if t.side == "opponent"]
+        punish = next((v for v in fact.variations if v.branch_id == "punishment_line"), None)
         diag_reason = (
-            fact.tactics[0].fact_summary
-            if fact.tactics
-            else f"这步 {mv_label} 给了对手宝贵的反击机会，局面主动权发生倾斜。"
+            opp_tactics[0].fact_summary
+            if opp_tactics
+            else (
+                punish.summary
+                if punish
+                else f"这步 {mv_label} 给了对手反击的机会，局面主动权被对方抢走。"
+            )
         )
         red_arrows = [
             BoardArrow(orig=a.orig, dest=a.dest, brush=a.brush)
@@ -143,7 +149,6 @@ def build_fallback_commentary(fact: MoveFact, *, degraded: bool = True) -> MoveC
             )
         )
 
-        punish = next((v for v in fact.variations if v.branch_id == "punishment_line"), None)
         if punish and punish.moves_san:
             beats.append(
                 StoryboardBeat(

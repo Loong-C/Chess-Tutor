@@ -166,7 +166,7 @@ def _detect_defend_or_evade(
                 )
             else:
                 directly_defends = sq in board_after.attacks(to_sq)
-                action_word = "新增直接保护" if directly_defends else "垫子阻断攻击线、化解了对"
+                action_word = "新增保护，看住了" if directly_defends else "挡在对手的进攻路线上，护住了"
                 intents.append(
                     IntentFact(
                         intent=MoveIntentType.DEFEND_THREATENED,
@@ -539,7 +539,7 @@ def _detect_pawn_break_or_space(
                         salience=0.77,
                         key_squares=[sq_name(to_sq), sq_name(t_sq)],
                         fact_summary=(
-                            f"推进 {sq_name(to_sq)} 兵直接顶击对手{piece_label(tp, t_sq)}，借先手扩张空间并迫使其表态后撤"
+                            f"推进 {sq_name(to_sq)} 兵顺势驱赶对手的{piece_label(tp, t_sq)}，同时为己方赢得活动空间"
                         ),
                     )
                 ],
@@ -608,7 +608,7 @@ def _detect_development_and_center(
         and chess.square_rank(to_sq) != home_rank
     ):
         center_hits = [sq_name(s) for s in (board_after.attacks(to_sq) & CORE_CENTER)]
-        center_note = f"并直接控制中心 {'/'.join(center_hits)} 格" if center_hits else "加快子力动员"
+        center_note = f"并直接控制中心 {'/'.join(center_hits)} 格" if center_hits else "加快出子节奏"
         intents.append(
             IntentFact(
                 intent=MoveIntentType.OPENING_DEVELOPMENT,
@@ -766,9 +766,9 @@ def _detect_exchange_or_maneuver(
     mob_before = len(board_before.attacks(move.from_square))
     mob_after = len(board_after.attacks(to_sq))
     mob_note = (
-        f"将控制格数由 {mob_before} 格提升至 {mob_after} 格"
+        f"把活动范围从 {mob_before} 格扩大到 {mob_after} 格"
         if mob_after > mob_before
-        else "重新协调子力站位并保持阵型弹性"
+        else "把棋子调整到更顺手的位置，方便下一步配合"
     )
     intents.append(
         IntentFact(

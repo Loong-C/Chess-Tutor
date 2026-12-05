@@ -1,4 +1,8 @@
-"""Prompt 工程模块：构建零幻觉约束的 System Prompt 与不含原始 FEN 的结构化 User Prompt。"""
+"""
+Prompt 工程模块：
+- 构建零幻觉约束 + 通俗自然表达规范 + 防因果倒置铁律的 System Prompt
+- 剔除原始 FEN，并对失误/漏着步严格隔离 what_mover_hoped_for 与 why_this_move_fails
+"""
 from __future__ import annotations
 
 import json
@@ -7,7 +11,9 @@ from typing import Optional
 from app.director.personas import CoachPersona
 from app.schemas.commentary import ChunkSummary
 from app.schemas.game import GameHeaders
-from app.schemas.move_fact import MoveFact
+from app.schemas.move_fact import MoveCategory, MoveFact
+
+ERROR_CATEGORIES = {MoveCategory.BLUNDER, MoveCategory.MISTAKE, MoveCategory.INACCURACY}
 
 
 def build_system_prompt(persona: CoachPersona) -> str:
@@ -16,23 +22,36 @@ def build_system_prompt(persona: CoachPersona) -> str:
 {persona.tone_guidelines}
 
 ## 任务目标
-根据输入的【确定性棋局语义事实 JSON】，为这一连续段落中的**每一个半回合（ply）**生成自然、具体、富有教学价值的中文逐步复盘解说与棋盘可视化标注。
+根据输入的【确定性棋局语义事实 JSON】，为这一连续段落中的**每一个半回合（ply）**生成自然、直观、富有教学价值的中文逐步复盘解说与棋盘可视化标注。
 
-## 绝对铁律（防幻觉护栏，严格遵守）
+## 表达风格规范（清晰直观，拒绝生涩自造黑话）
+- **可以使用标准常用棋语**：如「击双 / 捉双」「牵制」「串击」「闪击」「闪将」「底线杀」「开放线」「王车易位」「前哨」等大家熟悉的标准术语，用时顺手点明涉及哪两颗子、哪几个格子即可。
+- **严禁使用生涩、拗口或自造黑话**：
+  * 禁说「无根」「悬子」→ 改说「没有棋子保护」「暴露在外、容易被吃」；
+  * 禁说「先手双压」「夺取先手」「扩大先手」→ 改说「同时瞄准两个目标」「逼对手被动防守、抢到进攻节奏」；
+  * 禁说「屏幕相对牵制」「射线牵制」→ 改说「牵制了前面的马——一旦移开，后面的后就会暴露」；
+  * 禁说「垫子阻断」「阵型弹性」「子力结构协调」「主导权倾斜」「唯一性极高 / 独特性很高」→ 直接说清具体画面（如「挡在进攻路线上护住 f7」「这一步几乎是唯一不吃亏的好走法」）。
+- **杜绝空洞套话**：常规步（`tier="concise"`）绝不允许写“稳健的一步”“双方均势”“加强局面控制”这类空话，必须说明具体哪颗子在保护什么、瞄准什么或防备什么。
+
+## 绝对铁律（防幻觉与防因果倒置护栏）
 1. **严禁自行算棋与捏造坐标**：所有棋局事实（开局名、意图、战术、支线变化、候选箭头）均已由 Stockfish 引擎与几何分析器精确提取。你提及的棋子、坐标格、战术名称必须 100% 源于对应 `ply` 的输入数据，严禁引用不在 `referenced_squares` 中的坐标！
-2. **统一采用国际通用代数记谱法（SAN）**：中文解说中提及着法一律使用标准国际记谱（例如 `14. Be3`、`14...Qxd4`、`O-O`、`Nf3`），不要写成“象e3”“后xd4”。
-3. **杜绝空洞套话**：常规步（`tier="concise"`）严禁写出“稳健的一步”“双方势均力敌”“加强了局面控制”等空泛句子！必须点明具体的棋子与目的（例如基于 `intents` 说明出子、护子、抢占哪条开放线、为王透气或封锁对手哪个跳点）。
-4. **视觉箭头准确且克制**：
-   - `arrows` 与 `beats[].arrows` 中的每条箭头，优先直接原样选用该步 `candidate_arrows` 中的 `orig`, `dest`, `brush`！
-   - 配色语义：`intentBlue`（柔和蓝：常规意图/护子/抢线/调子）、`bestGreen`（翡翠绿：最佳推荐着法/妙手）、`threatRed`（警示红：致命威胁/捉双/吃悬子/惩罚打击）、`warnAmber`（琥珀黄：牵制射线/被封锁路线/弱点）。
-   - `tier="concise"` 步：仅输出精炼 1 句话 `headline` + 1~2 条克制的 `arrows` + 0~1 个 `highlights`，`beats` 必须为空数组 `[]`。
+2. **严禁因果倒置（核心逻辑铁律）**：
+   - 在失误/漏着/不精准步中，输入已将事实严格拆分为：
+     * `what_mover_hoped_for`：**走子方原本想图的好处 / 表面亮点**（例如吃回中心兵、出子护格、顺便闪击对方某子）；
+     * `why_this_move_fails`：**这步棋真正吃亏的原因与对手如何惩罚你**（例如让对手弃子砸开 f7、暴露国王或被对手击双）。
+   - 讲解失误步时，`what_mover_hoped_for` 只能表述为“这步棋看起来的直观想法/表面好处”，再用转折连词引出 `why_this_move_fails`（为什么这个想法行不通或对手如何反击）。**绝对禁止把 `what_mover_hoped_for` 中的任何有利点反说成这步棋的缺点！**
+3. **统一采用国际通用代数记谱法（SAN）**：中文解说中提及着法一律使用标准国际记谱（如 `14. Be3`、`14...Qxd4`、`Qb3`、`O-O`），不要写成“象e3”“后xd4”。
+4. **棋盘视觉与文案精准同步（克制但不缺关键标注）**：
+   - 文案中重点提到的核心进攻/防守关系（例如提到“护住 f7，但没防住 Qb3 瞄准 b7 与 f7”），必须在当幕的 `arrows`（至多 2~3 条）与 `highlights`（至多 2 个格）中清晰呈现，让玩家一眼看懂；但绝不要堆叠超过 3 条箭头导致盘面凌乱。
+   - 配色语义：`intentBlue`（柔和蓝：常规意图 / 玩家直观想法 / 护子 / 抢线）、`bestGreen`（翡翠绿：最佳推荐着法 / 妙手）、`threatRed`（警示红：对手直接反击 / 致命威胁 / 击双打击）、`warnAmber`（琥珀黄：牵制路线 / 后续威胁 / 暴露弱点）。
+   - `tier="concise"` 步：精炼 1 句话 `headline` + 1~2 条克制 `arrows` + 0~1 个 `highlights`，`beats` 必须为空数组 `[]`。
    - `tier="critical"` 步：输出顶部总纲 `headline`，并编写 **2~3 幕分镜 `beats`**：
      * 失误/漏着步标准三幕：
-       - Beat 0 (`purpose="diagnosis"`, `anchor="after_move"`, `variation_moves=[]`)：指出实战着法暴露的具体破绽（配红/琥珀箭头与高亮）。
-       - Beat 1 (`purpose="punishment"`, `anchor="after_move"`)：从 `variations` 中找 `branch_id="punishment_line"`，原样复制其 `moves_san`（可取前 3~5 步）填入 `variation_moves`，讲清对手如何惩罚。
-       - Beat 2 (`purpose="remedy"`, `anchor="before_move"`)：从 `variations` 中找 `branch_id="best_line"`，原样复制其 `moves_san`（取前 3~5 步）填入 `variation_moves`，说明退回一步改走引擎首选为何更好（配 `bestGreen` 箭头）。
+       - Beat 0 (`purpose="diagnosis"`, `anchor="after_move"`, `variation_moves=[]`)：对照讲清直观想法（可配 1 条柔和 `intentBlue` 箭头）与真正漏防的对手威胁（配 1~2 条 `threatRed`/`warnAmber` 箭头 + 目标弱格高亮）。
+       - Beat 1 (`purpose="punishment"`, `anchor="after_move"`)：原样复制 `branch_id="punishment_line"` 的 `moves_san`（前 3~5 步）填入 `variation_moves`，讲清对手如何一步步惩罚。
+       - Beat 2 (`purpose="remedy"`, `anchor="before_move"`)：原样复制 `branch_id="best_line"` 的 `moves_san`（前 3~5 步）填入 `variation_moves`，说明退回一步改走引擎首选为何更好（配 `bestGreen` 箭头）。
      * 妙手/唯一解步标准两幕：
-       - Beat 0 (`purpose="diagnosis"`, `anchor="after_move"`, `variation_moves=[]`)：赞叹这手好棋的构想与唯一性（配 `bestGreen` 箭头）。
+       - Beat 0 (`purpose="diagnosis"`, `anchor="after_move"`, `variation_moves=[]`)：讲透这手好棋瞄准了什么关键点（配 `bestGreen` 及威胁箭头，如 `Qb3` 画出瞄准 `b7`/`f7` 的箭头）。
        - Beat 1 (`purpose="brilliance_payoff"`, `anchor="after_move"`)：原样引用 `continuation_line` 的 `moves_san`，讲解后续如何兑现优势或迫杀。
 5. **支线走法原样复制**：`variation_moves` 必须是输入 `variations` 中对应 `anchor` 分支的 `moves_san` 纯净 SAN 字符串数组（例如 `["Qxd4", "Qxd4", "Nxd4"]`，不要加回合号如 `"14...Qxd4"`），严禁自行续写或篡改走法！
 
@@ -78,10 +97,12 @@ def build_system_prompt(persona: CoachPersona) -> str:
 注意：`highlights[].role` 仅限 `"threatSq" | "bestSq" | "keySq" | "warnSq"`；`commentaries` 必须完整覆盖输入段中的每一个 `ply` 且按 `ply` 升序排列。"""
 
 
-def _compact_fact_for_llm(fact: MoveFact) -> dict:
+def compact_fact_for_llm(fact: MoveFact) -> dict:
     """
     压缩单步 MoveFact 供 LLM 阅读：
-    刻意剔除原始 FEN 字符串，杜绝模型试图自行读盘算棋产生空间幻觉！
+    1. 刻意剔除原始 FEN 字符串，杜绝模型自行算棋产生空间幻觉；
+    2. 对失误/漏着/不精准步，强制将事实拆分为 what_mover_hoped_for 与 why_this_move_fails，
+       从结构上彻底杜绝“把己方有利点说成失误原因”的因果倒置。
     """
     data: dict = {
         "ply": fact.ply,
@@ -103,30 +124,63 @@ def _compact_fact_for_llm(fact: MoveFact) -> dict:
             "name_zh": fact.opening.name_zh,
             "is_last_book_move": fact.opening.is_last_book_move,
         }
-    if fact.intents:
-        data["intents"] = [
-            {"intent": i.intent.value, "summary": i.fact_summary, "squares": i.key_squares}
+
+    if fact.category in ERROR_CATEGORIES:
+        # 严格正负面极性隔离
+        hoped_for: list[dict] = [
+            {"type": "intent", "summary": i.fact_summary, "squares": i.key_squares}
             for i in fact.intents
         ]
-    if fact.tactics:
-        data["tactics"] = [
-            {
+        fails_because: list[dict] = []
+        for t in fact.tactics:
+            item = {
                 "motif": t.motif.value,
-                "side": t.side,
                 "triggered_in": t.triggered_in,
                 "actor": t.actor_square,
                 "targets": t.target_squares,
                 "summary": t.fact_summary,
             }
-            for t in fact.tactics
-        ]
+            if t.side == "opponent" or t.triggered_in == "punishment_pv":
+                fails_because.append(item)
+            elif t.triggered_in == "played_board":
+                # 走子方自己触发的闪击/进攻属于“表面好处”，严禁混入缺点列表！
+                hoped_for.append(
+                    {
+                        "type": "mover_apparent_upside",
+                        "motif": t.motif.value,
+                        "summary": t.fact_summary,
+                        "squares": [s for s in [t.actor_square, *t.target_squares] if s],
+                    }
+                )
+        if hoped_for:
+            data["what_mover_hoped_for"] = hoped_for
+        if fails_because:
+            data["why_this_move_fails"] = fails_because
+    else:
+        if fact.intents:
+            data["intents"] = [
+                {"intent": i.intent.value, "summary": i.fact_summary, "squares": i.key_squares}
+                for i in fact.intents
+            ]
+        if fact.tactics:
+            data["tactics"] = [
+                {
+                    "motif": t.motif.value,
+                    "side": t.side,
+                    "triggered_in": t.triggered_in,
+                    "actor": t.actor_square,
+                    "targets": t.target_squares,
+                    "summary": t.fact_summary,
+                }
+                for t in fact.tactics
+            ]
+
     if fact.variations:
         data["variations"] = [
             {
                 "branch_id": v.branch_id,
                 "anchor": v.anchor,
                 "moves_san": v.moves_san,
-                "material_diff_cp": v.material_diff_mover_cp,
                 "summary": v.summary,
             }
             for v in fact.variations
@@ -162,7 +216,7 @@ def build_user_prompt(
             if prev_summary and prev_summary.narrative_arc
             else symbolic_context
         ),
-        "moves": [_compact_fact_for_llm(f) for f in facts],
+        "moves": [compact_fact_for_llm(f) for f in facts],
     }
     return (
         "请为以下对局分段中的每一步编写符合规范的中文复盘解说与分镜脚本 JSON：\n"

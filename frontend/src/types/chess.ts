@@ -172,6 +172,38 @@ export interface CoachPersona {
   description: string;
 }
 
+export interface ChatHistoryTurn {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export type VerdictType = 'good' | 'playable' | 'inaccuracy' | 'mistake' | 'blunder';
+
+export interface PositionAskRequest {
+  base_fen: string;
+  before_move_fen?: string | null;
+  sandbox_moves_san: string[];
+  question: string;
+  persona?: string;
+  game_context?: string | null;
+  history?: ChatHistoryTurn[];
+}
+
+export interface PositionAskResponse {
+  answer: string;
+  analyzed_move_san?: string | null;
+  verdict?: VerdictType | null;
+  win_delta?: number | null;
+  best_move_san?: string | null;
+  anchor_fen: string;
+  arrows: BoardArrow[];
+  highlights: SquareHighlight[];
+  variation_label?: string | null;
+  variation_anchor_fen?: string | null;
+  variation_moves: string[];
+  degraded_fallback?: boolean;
+}
+
 export const CATEGORY_META: Record<
   MoveCategory,
   { label: string; symbol: string; color: string; bg: string; badgeBg: string }

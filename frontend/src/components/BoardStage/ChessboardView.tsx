@@ -26,7 +26,7 @@ interface ChessboardViewProps {
   lastMove?: [Key, Key];
   dests: Map<Key, Key[]>;
   autoShapes: DrawShape[];
-  borderAccent?: 'branch' | 'remedy' | 'sandbox' | null;
+  borderAccent?: 'branch' | 'remedy' | 'sandbox' | 'qa' | null;
   onUserMove: (orig: Key, dest: Key) => void;
 }
 
@@ -116,11 +116,13 @@ export function ChessboardView({
   const ringClass =
     borderAccent === 'sandbox'
       ? 'ring-2 ring-cyan-400/75 shadow-[0_0_24px_rgba(34,211,238,0.22)]'
-      : borderAccent === 'remedy'
-        ? 'ring-2 ring-emerald-400/75 shadow-[0_0_24px_rgba(16,185,129,0.22)]'
-        : borderAccent === 'branch'
-          ? 'ring-2 ring-amber-400/75 shadow-[0_0_24px_rgba(245,158,11,0.22)]'
-          : 'ring-1 ring-slate-700/80';
+      : borderAccent === 'qa'
+        ? 'ring-2 ring-sky-400/75 shadow-[0_0_24px_rgba(56,189,248,0.22)]'
+        : borderAccent === 'remedy'
+          ? 'ring-2 ring-emerald-400/75 shadow-[0_0_24px_rgba(16,185,129,0.22)]'
+          : borderAccent === 'branch'
+            ? 'ring-2 ring-amber-400/75 shadow-[0_0_24px_rgba(245,158,11,0.22)]'
+            : 'ring-1 ring-slate-700/80';
 
   return (
     <div

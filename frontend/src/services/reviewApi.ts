@@ -3,6 +3,8 @@ import type {
   GameImportResponse,
   MoveCommentary,
   MoveFact,
+  PositionAskRequest,
+  PositionAskResponse,
   SampleGameSummary,
 } from '../types/chess';
 
@@ -50,6 +52,21 @@ export async function prioritizePly(gameId: string, ply: number): Promise<void> 
   } catch {
     // 非阻塞优化请求，忽略网络偶发失败
   }
+}
+
+export async function askPositionCoach(
+  req: PositionAskRequest
+): Promise<PositionAskResponse> {
+  const res = await fetch(`${API_BASE}/positions/ask`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: '教练暂时无法回应，请稍后重试' }));
+    throw new Error(err.detail || '提问失败');
+  }
+  return res.json();
 }
 
 export interface StreamHandlers {

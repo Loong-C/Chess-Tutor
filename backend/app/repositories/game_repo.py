@@ -21,6 +21,9 @@ from app.schemas.move_fact import MoveFact
 
 logger = logging.getLogger(__name__)
 
+# 升级解说提示词或语义提取算法时递增版本号，自动淘汰旧版缓存
+CACHE_SCHEMA_VERSION = "v2"
+
 
 class CachedGameRecord(BaseModel):
     pgn_hash: str
@@ -51,7 +54,7 @@ class LocalJsonGameRepository:
 
     def _file_path(self, pgn_hash: str, persona: str) -> Path:
         safe_persona = "".join(c for c in persona if c.isalnum() or c in ("_", "-")) or "default"
-        return self._dir / f"{pgn_hash}_{safe_persona}.json"
+        return self._dir / f"{pgn_hash}_{safe_persona}_{CACHE_SCHEMA_VERSION}.json"
 
     def get_cached(self, pgn_hash: str, persona: str) -> Optional[CachedGameRecord]:
         if not self._enabled:

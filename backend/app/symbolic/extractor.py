@@ -86,25 +86,32 @@ def analyze_transition(
     pre_pv_uci = eval_before.best_line.pv_uci if eval_before.lines else []
     post_pv_uci = eval_after.best_line.pv_uci if eval_after.lines else []
 
-    # 1. 检测弃子特征（供妙手 !! 判定）及预判对手惩罚首步是否有战术
+    # 1. 检测弃子特征（供妙手 !! 判定）及预判对手惩罚前 3 半回合内是否有战术组合（如 6. Nxf7 Kxf7 7. Qf3+）
     is_sacrifice = detect_sacrifice_motif(board_before, move, board_after, post_pv_uci)
     has_sharp_punishment = False
     if post_pv_uci:
-        try:
-            r0 = chess.Move.from_uci(post_pv_uci[0])
-            if r0 in board_after.legal_moves:
-                b_r0 = board_after.copy(stack=False)
-                b_r0.push(r0)
-                r0_tactics, _ = detect_move_tactics(
-                    board_after,
-                    r0,
-                    b_r0,
+        probe_b = board_after.copy(stack=False)
+        for step_idx, uci_tok in enumerate(post_pv_uci[:3]):
+            try:
+                step_mv = chess.Move.from_uci(uci_tok)
+            except ValueError:
+                break
+            if step_mv not in probe_b.legal_moves:
+                break
+            b_next = probe_b.copy(stack=False)
+            b_next.push(step_mv)
+            if step_idx % 2 == 0:
+                step_tactics, _ = detect_move_tactics(
+                    probe_b,
+                    step_mv,
+                    b_next,
                     side_label="opponent",
                     triggered_in="punishment_pv",
                 )
-                has_sharp_punishment = bool(r0_tactics) or b_r0.is_checkmate()
-        except ValueError:
-            pass
+                if step_tactics or b_next.is_checkmate():
+                    has_sharp_punishment = True
+                    break
+            probe_b = b_next
 
     # 2. 着法分类与解说层级判定
     category, tier, mover_win_delta, uniqueness_gap = classify_move(
@@ -185,7 +192,7 @@ def analyze_transition(
         if back_rank is not None:
             tactics.append(back_rank)
 
-    # 4. 提取常规步具体意图（将死步无需补充琐碎意图；错误步视觉焦点优先留给惩罚与正解）
+    # 4. 提取常规步具体意图（将死步无需补充）
     if board_after.is_checkmate():
         intents, intent_arrows = [], []
     else:
@@ -196,8 +203,34 @@ def analyze_transition(
             phase=phase,
             post_pv_uci=post_pv_uci,
         )
-    if not is_error_move:
-        # 常规步和妙手步将柔和意图箭头放入候选
+
+    # 极性颜色铁律：在失误/漏着步中，走子方自己触发的表面战术箭头（如 d8->g5 闪击）
+    # 绝不能标成代表危险的 threatRed，统一转为柔和 intentBlue 作为“走子方表面意图”
+    if is_error_move:
+        sanitized_played_arrows: list[CandidateArrow] = []
+        mover_tactic_edges = {
+            (t.actor_square, tsq)
+            for t in tactics
+            if t.side == "mover" and t.actor_square
+            for tsq in t.target_squares
+        }
+        for arr in raw_arrows:
+            if (arr.orig, arr.dest) in mover_tactic_edges:
+                sanitized_played_arrows.append(
+                    arr.model_copy(
+                        update={
+                            "brush": ArrowBrush.INTENT_BLUE,
+                            "reason": f"走子方表面意图：{arr.reason}",
+                        }
+                    )
+                )
+            else:
+                sanitized_played_arrows.append(arr)
+        raw_arrows = sanitized_played_arrows
+        # 同时保留显著度最高的 1 条玩家直观意图蓝箭头，供 Beat 0 做“想干嘛(蓝) vs 漏防了啥(红)”对比
+        if intent_arrows:
+            raw_arrows.append(intent_arrows[0])
+    else:
         if is_positive_critical:
             raw_arrows.insert(
                 0,
@@ -211,9 +244,9 @@ def analyze_transition(
             )
         raw_arrows.extend(intent_arrows)
 
-    # 5. 关键步构建实战惩罚/收益分支与引擎最佳分支
+    # 5. 关键步与所有不精准/失误/漏着步均构建惩罚与最佳分支，确保任何错误步都有明确的 why_this_move_fails 依据
     variations = []
-    if tier == CommentaryTier.CRITICAL:
+    if tier == CommentaryTier.CRITICAL or is_error_move:
         variations, pv_tactics, pv_arrows = compare_critical_branches(
             board_before,
             move,

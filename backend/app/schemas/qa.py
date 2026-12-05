@@ -1,0 +1,49 @@
+"""交互式「问教练 / 自由试下追问」请求与响应 Schema。"""
+from __future__ import annotations
+
+from typing import Literal, Optional
+
+from pydantic import BaseModel, Field
+
+from app.schemas.commentary import BoardArrow, SquareHighlight
+
+
+class ChatHistoryTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str
+
+
+class PositionAskRequest(BaseModel):
+    base_fen: str = Field(..., description="当前基准盘面 FEN（若处于沙盒模式，则为进入沙盒前的起点 FEN）")
+    before_move_fen: Optional[str] = Field(
+        None,
+        description="可选：当前主线步走之前的盘面 FEN，便于玩家在走完某步后直接文字追问“如果刚才改走 X 会怎样”",
+    )
+    sandbox_moves_san: list[str] = Field(
+        default_factory=list,
+        description="玩家在棋盘沙盒中刚刚试下的 0~6 步着法（SAN 数组）",
+    )
+    question: str = Field(..., min_length=1, max_length=500)
+    persona: str = "gentle_mentor"
+    game_context: Optional[str] = Field(
+        None, description="当前对局的轻量背景信息（如开局名、当前回合与实战刚走的招法）"
+    )
+    history: list[ChatHistoryTurn] = Field(default_factory=list)
+
+
+VerdictType = Literal["good", "playable", "inaccuracy", "mistake", "blunder"]
+
+
+class PositionAskResponse(BaseModel):
+    answer: str
+    analyzed_move_san: Optional[str] = None
+    verdict: Optional[VerdictType] = None
+    win_delta: Optional[float] = None
+    best_move_san: Optional[str] = None
+    anchor_fen: str
+    arrows: list[BoardArrow] = Field(default_factory=list)
+    highlights: list[SquareHighlight] = Field(default_factory=list)
+    variation_label: Optional[str] = None
+    variation_anchor_fen: Optional[str] = None
+    variation_moves: list[str] = Field(default_factory=list)
+    degraded_fallback: bool = False

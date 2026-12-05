@@ -113,8 +113,8 @@ def detect_pins_and_skewers(
                         target_squares=[sq_name(sq1), sq_name(sq2)],
                         ray_squares=ray_squares_between(s_sq, sq2),
                         fact_summary=(
-                            f"{piece_label(slider, s_sq)}沿射线绝对牵制了"
-                            f"{piece_label(p1, sq1)}（后方是{piece_label(p2, sq2)}）"
+                            f"{piece_label(slider, s_sq)}绝对牵制了{piece_label(p1, sq1)}"
+                            f"（后面就是{piece_label(p2, sq2)}，因此它动弹不得）"
                         ),
                     )
                 )
@@ -124,12 +124,12 @@ def detect_pins_and_skewers(
                         orig=sq_name(s_sq),
                         dest=sq_name(sq2),
                         brush=ArrowBrush.WARN_AMBER,
-                        reason=f"{sq_name(s_sq)} 绝对牵制 {sq_name(sq1)} 至 {sq_name(sq2)}",
+                        reason=f"{sq_name(s_sq)} 牵制 {sq_name(sq1)} 至 {sq_name(sq2)}",
                     )
                 )
                 continue
 
-            # 2. 相对牵制（前方子保护后方更高价值子，且后方子价值高于滑行子或无根）
+            # 2. 相对牵制（前方子保护后方更高价值子，且后方子价值高于滑行子或没有保护）
             if (
                 p1.piece_type != chess.PAWN
                 and v2 > v1
@@ -144,8 +144,8 @@ def detect_pins_and_skewers(
                         target_squares=[sq_name(sq1), sq_name(sq2)],
                         ray_squares=ray_squares_between(s_sq, sq2),
                         fact_summary=(
-                            f"{piece_label(slider, s_sq)}相对牵制了{piece_label(p1, sq1)}，"
-                            f"一旦移开将暴露后方的{piece_label(p2, sq2)}"
+                            f"{piece_label(slider, s_sq)}牵制了{piece_label(p1, sq1)}——"
+                            f"一旦移开，后面的{piece_label(p2, sq2)}就会暴露在攻击下"
                         ),
                     )
                 )
@@ -155,7 +155,7 @@ def detect_pins_and_skewers(
                         orig=sq_name(s_sq),
                         dest=sq_name(sq2),
                         brush=ArrowBrush.WARN_AMBER,
-                        reason=f"{sq_name(s_sq)} 相对牵制 {sq_name(sq1)} 瞄准 {sq_name(sq2)}",
+                        reason=f"{sq_name(s_sq)} 牵制 {sq_name(sq1)} 瞄准 {sq_name(sq2)}",
                     )
                 )
                 continue
@@ -177,7 +177,7 @@ def detect_pins_and_skewers(
                             see_gain_cp=see_back,
                             fact_summary=(
                                 f"{piece_label(slider, s_sq)}串击{piece_label(p1, sq1)}，"
-                                f"迫使其避让后可顺势吃掉后方的{piece_label(p2, sq2)}"
+                                f"逼它躲开后就能顺手吃掉后面的{piece_label(p2, sq2)}"
                             ),
                         )
                     )
@@ -202,7 +202,11 @@ def detect_fork(
     side_label: Literal["mover", "opponent"],
     triggered_in: Literal["played_board", "punishment_pv", "best_pv"],
 ) -> tuple[Optional[TacticalFact], list[CandidateArrow]]:
-    """检测刚落子到 to_sq 的棋子是否制造了真实的捉双（Fork / Double Attack）。"""
+    """
+    检测刚落子到 to_sq 的棋子是否制造了真实的击双/双重攻击（Fork / Double Attack）：
+    - 既识别对王/后/车/象/马的传统击双；
+    - 也识别对弱兵的双重打击（如 7. Qb3 同时瞄准无人保护的 b7 兵与配合 c4 象集火的 f7 弱兵）。
+    """
     mover_color = board_before.turn
     opp_color = not mover_color
     to_sq = move.to_square
@@ -210,7 +214,7 @@ def detect_fork(
     if mover_piece is None or mover_piece.piece_type == chess.KING:
         return None, []
 
-    # 如果刚落子到 to_sq 本身就马上要白送（SEE <= -200 且没有将军），通常不是有效捉双
+    # 如果刚落子到 to_sq 本身就马上要白送（SEE <= -200 且没有将军），通常不是有效击双
     probe_self_see = see_move(board_before, move)
     if probe_self_see <= -200 and not board_after.is_check():
         return None, []
@@ -218,46 +222,97 @@ def detect_fork(
     mover_val = PIECE_VALUES[mover_piece.piece_type]
     probe_next = board_after.copy(stack=False)
     probe_next.turn = mover_color
+    opp_king_sq = board_after.king(opp_color)
+    weak_king_pawn_sq = chess.F7 if opp_color == chess.BLACK else chess.F2
 
-    targets: list[tuple[chess.Square, chess.Piece, int]] = []
-    for t_sq in board_after.attacks(to_sq):
+    # 计算直接攻击格 + 友方同射线滑行子电池阵（X-Ray Battery，如 Qb3 透过 c4 象协同瞄准 f7）
+    direct_attacks = board_after.attacks(to_sq)
+    xray_battery_targets: set[chess.Square] = set()
+    if mover_piece.piece_type in (chess.QUEEN, chess.ROOK, chess.BISHOP):
+        for df, dr in _slider_dirs(mover_piece.piece_type):
+            hits = _walk_ray(board_after, to_sq, df, dr)
+            if len(hits) == 2:
+                (sq1, p1), (sq2, p2) = hits
+                if p1.color == mover_color and p2.color == opp_color:
+                    # 确认前方的友方滑行子 p1 确实也能沿 (df, dr) 攻击 sq2（构成真实电池阵）
+                    if (df, dr) in _slider_dirs(p1.piece_type):
+                        xray_battery_targets.add(sq2)
+
+    all_target_squares = set(direct_attacks) | xray_battery_targets
+    targets: list[tuple[chess.Square, chess.Piece, int, bool]] = []  # (sq, piece, score, is_pawn)
+    for t_sq in all_target_squares:
         t_piece = board_after.piece_at(t_sq)
         if t_piece is None or t_piece.color != opp_color:
             continue
         t_val = PIECE_VALUES[t_piece.piece_type]
+        is_xray_hit = t_sq in xray_battery_targets
 
         if t_piece.piece_type == chess.KING:
-            targets.append((t_sq, t_piece, 20000))
+            if not is_xray_hit:
+                targets.append((t_sq, t_piece, 20000, False))
             continue
 
-        # 兵仅在绝对无保护且攻击者非后时计入次要目标，优先统计轻重子
         if t_piece.piece_type == chess.PAWN:
-            if not board_after.attackers(opp_color, t_sq) and mover_val <= 500:
-                targets.append((t_sq, t_piece, 100))
+            defenders = board_after.attackers(opp_color, t_sq)
+            # 若通过电池阵透射，额外计入 1 个后方电池攻击子
+            attacker_count = len(board_after.attackers(mover_color, t_sq)) + (1 if is_xray_hit else 0)
+            is_undefended = len(defenders) == 0 and not is_xray_hit
+            is_king_weak_battery = (
+                (t_sq == weak_king_pawn_sq or (opp_king_sq is not None and chess.square_distance(t_sq, opp_king_sq) == 1))
+                and attacker_count >= 2
+                and attacker_count >= len(defenders)
+            )
+            if is_undefended:
+                targets.append((t_sq, t_piece, 130, True))
+            elif is_king_weak_battery:
+                targets.append((t_sq, t_piece, 160, True))
+            elif not is_xray_hit:
+                cap_see = see_move(probe_next, chess.Move(to_sq, t_sq))
+                if cap_see >= 90 and attacker_count > len(defenders):
+                    targets.append((t_sq, t_piece, 110, True))
             continue
 
+        if is_xray_hit:
+            continue
         cap_see = see_move(probe_next, chess.Move(to_sq, t_sq))
         if t_val > mover_val or cap_see >= 150:
-            targets.append((t_sq, t_piece, max(cap_see, t_val - mover_val)))
+            targets.append((t_sq, t_piece, max(cap_see, t_val - mover_val), False))
 
-    # 要求至少 2 个真实目标，且至少包含 2 个非兵目标或 1 王 + 1 非兵目标
-    valuable_targets = [t for t in targets if t[1].piece_type != chess.PAWN]
-    if len(valuable_targets) < 2:
+    if len(targets) < 2:
         return None, []
 
-    valuable_targets.sort(key=lambda x: x[2], reverse=True)
-    top_targets = valuable_targets[:2]
-    target_names = [piece_label(p, s) for s, p, _ in top_targets]
+    non_pawn_targets = [t for t in targets if not t[3]]
+    pawn_targets = [t for t in targets if t[3]]
+
+    # 满足以下任一即构成高置信度击双/双重威胁：
+    # 1) 至少 2 个非兵目标（含王/后/车/象/马）
+    # 2) 1 个非兵高价值目标（如将军敌王）+ 1 个无人保护/受集火弱兵
+    # 3) 后/车/象/马同时瞄准 2 个脆弱弱兵（至少 1 个是王前弱点集火如 f7，另 1 个无人保护如 b7）
+    valid_double_attack = (
+        len(non_pawn_targets) >= 2
+        or (len(non_pawn_targets) >= 1 and len(pawn_targets) >= 1 and non_pawn_targets[0][2] >= 300)
+        or (
+            mover_piece.piece_type in (chess.QUEEN, chess.KNIGHT, chess.BISHOP, chess.ROOK)
+            and len(pawn_targets) >= 2
+            and any(p[2] >= 160 for p in pawn_targets)
+        )
+    )
+    if not valid_double_attack:
+        return None, []
+
+    targets.sort(key=lambda x: x[2], reverse=True)
+    top_targets = targets[:2]
+    target_names = [piece_label(p, s) for s, p, _, _ in top_targets]
     fact = TacticalFact(
         motif=TacticalMotifType.FORK,
         side=side_label,
         triggered_in=triggered_in,
         actor_square=sq_name(to_sq),
-        target_squares=[sq_name(s) for s, _, _ in top_targets],
+        target_squares=[sq_name(s) for s, _, _, _ in top_targets],
         see_gain_cp=min(top_targets[0][2], top_targets[1][2]),
         fact_summary=(
-            f"{piece_label(mover_piece, to_sq)}发动捉双，同时打击"
-            f"{target_names[0]}与{target_names[1]}"
+            f"{piece_label(mover_piece, to_sq)}发动击双，同时瞄准"
+            f"{target_names[0]}与{target_names[1]}，让对手顾此失彼"
         ),
     )
     arrows = [
@@ -266,9 +321,9 @@ def detect_fork(
             orig=sq_name(to_sq),
             dest=sq_name(s),
             brush=ArrowBrush.THREAT_RED,
-            reason=f"捉双打击目标 {sq_name(s)}",
+            reason=f"击双瞄准目标 {sq_name(s)}",
         )
-        for i, (s, _, _) in enumerate(top_targets)
+        for i, (s, _, _, _) in enumerate(top_targets)
     ]
     return fact, arrows
 
@@ -452,8 +507,8 @@ def detect_hanging_pieces(
                 target_squares=[sq_name(sq)],
                 see_gain_cp=see_val,
                 fact_summary=(
-                    f"{piece_label(piece, sq)}陷入失守状态，"
-                    f"对手的{piece_label(att_piece, att_sq)}可直接吃子得利（SEE ≈ +{see_val}cp）"
+                    f"{piece_label(piece, sq)}没有足够保护，"
+                    f"对手的{piece_label(att_piece, att_sq)}可以直接吃掉获利"
                 ),
             )
         )

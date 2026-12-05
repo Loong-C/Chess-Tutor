@@ -13,11 +13,13 @@ import {
   type MoveCommentary,
   type MoveFact,
   type PlySnapshot,
+  type PositionAskResponse,
   type SquareHighlight,
   type StoryboardBeat,
 } from '../types/chess';
 
 export type BoardMode = 'MAINLINE' | 'STORYBOARD' | 'SANDBOX';
+export type RightLowerTab = 'moves' | 'ask';
 
 interface StoryboardState {
   beatIndex: number;
@@ -35,6 +37,19 @@ interface SandboxState {
   fens: string[];
   lastMoves: ([Key, Key] | undefined)[];
   cursor: number;
+}
+
+export interface QaPreviewState {
+  active: boolean;
+  messageId: string | null;
+  label: string;
+  fens: string[];
+  lastMoves: ([Key, Key] | undefined)[];
+  sans: string[];
+  cursor: number;
+  arrows: BoardArrow[];
+  highlights: SquareHighlight[];
+  isAutoPlaying: boolean;
 }
 
 export interface ReviewStoreState {
@@ -56,9 +71,17 @@ export interface ReviewStoreState {
   currentPly: number;
   orientation: 'white' | 'black';
   mode: BoardMode;
+  rightLowerTab: RightLowerTab;
 
   storyboard: StoryboardState;
   sandbox: SandboxState;
+
+  // 文本悬停 / 点击锁定棋盘瞬态聚光灯标注
+  hoverShapes: DrawShape[] | null;
+  pinnedTokenKey: string | null;
+
+  // 「问教练」回答支线棋盘试看覆盖层
+  qaPreview: QaPreviewState;
 
   // Actions
   loadGame: (res: GameImportResponse, pgnSource: string, persona: string) => void;
@@ -77,6 +100,7 @@ export interface ReviewStoreState {
   goToPly: (ply: number) => void;
   stepMainline: (delta: number) => void;
   flipOrientation: () => void;
+  setRightLowerTab: (tab: RightLowerTab) => void;
 
   selectBeat: (beatIndex: number) => void;
   stepVariation: (delta: number) => void;
@@ -87,6 +111,17 @@ export interface ReviewStoreState {
   makeSandboxMove: (orig: Key, dest: Key) => void;
   stepSandbox: (delta: number) => void;
   returnToMainline: () => void;
+
+  setHoverShapes: (shapes: DrawShape[] | null) => void;
+  togglePinnedHover: (tokenKey: string, shapes: DrawShape[]) => void;
+  clearHoverShapes: () => void;
+
+  openQaPreview: (messageId: string, resp: PositionAskResponse) => void;
+  stepQaPreview: (delta: number) => void;
+  setQaPreviewCursor: (cursor: number) => void;
+  toggleQaPreviewAutoPlay: () => void;
+  stopQaPreviewAutoPlay: () => void;
+  closeQaPreview: () => void;
 }
 
 const EMPTY_STORYBOARD: StoryboardState = {
@@ -105,6 +140,19 @@ const EMPTY_SANDBOX: SandboxState = {
   fens: [],
   lastMoves: [],
   cursor: 0,
+};
+
+const EMPTY_QA_PREVIEW: QaPreviewState = {
+  active: false,
+  messageId: null,
+  label: '',
+  fens: [],
+  lastMoves: [],
+  sans: [],
+  cursor: 0,
+  arrows: [],
+  highlights: [],
+  isAutoPlaying: false,
 };
 
 function buildBeatVariation(
@@ -140,7 +188,6 @@ function buildBeatVariation(
     }
   }
 
-  // 根据已确认交互规范：切换分镜默认定格在 anchor 起点，等待玩家手动点击播放或单步推进
   return {
     beatIndex: beat.beat_index,
     anchor: beat.anchor,
@@ -202,8 +249,12 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
   currentPly: 0,
   orientation: 'white',
   mode: 'MAINLINE',
+  rightLowerTab: 'moves',
   storyboard: EMPTY_STORYBOARD,
   sandbox: EMPTY_SANDBOX,
+  hoverShapes: null,
+  pinnedTokenKey: null,
+  qaPreview: EMPTY_QA_PREVIEW,
 
   loadGame: (res, pgnSource, persona) => {
     const factsByPly = normalizeFactMap(res.facts);
@@ -224,8 +275,12 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
       commentaryByPly,
       currentPly: 0,
       mode: 'MAINLINE',
+      rightLowerTab: 'moves',
       storyboard: EMPTY_STORYBOARD,
       sandbox: EMPTY_SANDBOX,
+      hoverShapes: null,
+      pinnedTokenKey: null,
+      qaPreview: EMPTY_QA_PREVIEW,
     });
   },
 
@@ -236,7 +291,6 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
       const nextComms = { ...state.commentaryByPly };
       for (const c of payload.commentaries) nextComms[c.ply] = c;
 
-      // 如果玩家正停留在刚就绪的关键步且不在沙盒中，自动激活分镜模式
       let mode = state.mode;
       let storyboard = state.storyboard;
       if (
@@ -315,9 +369,11 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
       mode,
       storyboard,
       sandbox: EMPTY_SANDBOX,
+      hoverShapes: null,
+      pinnedTokenKey: null,
+      qaPreview: EMPTY_QA_PREVIEW,
     });
 
-    // 若跳转到尚未生成的远端分段，触发后端插队优先生成
     if (
       clamped > 0 &&
       state.gameId &&
@@ -336,6 +392,8 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
   flipOrientation: () =>
     set((s) => ({ orientation: s.orientation === 'white' ? 'black' : 'white' })),
 
+  setRightLowerTab: (tab) => set({ rightLowerTab: tab }),
+
   selectBeat: (beatIndex) => {
     const state = get();
     const comm = state.commentaryByPly[state.currentPly];
@@ -347,6 +405,9 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
       mode: 'STORYBOARD',
       storyboard: sb,
       sandbox: EMPTY_SANDBOX,
+      hoverShapes: null,
+      pinnedTokenKey: null,
+      qaPreview: EMPTY_QA_PREVIEW,
     });
   },
 
@@ -364,6 +425,8 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
           variationCursor: nextCursor,
           isAutoPlaying: false,
         },
+        hoverShapes: null,
+        pinnedTokenKey: null,
       };
     });
   },
@@ -378,6 +441,8 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
           variationCursor: Math.max(0, Math.min(maxIdx, cursor)),
           isAutoPlaying: false,
         },
+        hoverShapes: null,
+        pinnedTokenKey: null,
       };
     });
   },
@@ -390,7 +455,6 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
       if (state.storyboard.isAutoPlaying) {
         return { storyboard: { ...state.storyboard, isAutoPlaying: false } };
       }
-      // 如果已停在支线终点，点击播放自动从锚点重播
       const startCursor =
         state.storyboard.variationCursor >= maxIdx ? 0 : state.storyboard.variationCursor;
       return {
@@ -399,6 +463,8 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
           variationCursor: startCursor,
           isAutoPlaying: true,
         },
+        hoverShapes: null,
+        pinnedTokenKey: null,
       };
     });
   },
@@ -421,7 +487,7 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
     }
     if (!move) return;
 
-    if (state.mode === 'SANDBOX') {
+    if (state.mode === 'SANDBOX' && !state.qaPreview.active) {
       const prefixSans = state.sandbox.movesSan.slice(0, state.sandbox.cursor);
       const prefixFens = state.sandbox.fens.slice(0, state.sandbox.cursor + 1);
       const prefixLast = state.sandbox.lastMoves.slice(0, state.sandbox.cursor + 1);
@@ -433,18 +499,24 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
           lastMoves: [...prefixLast, [move.from as Key, move.to as Key]],
           cursor: prefixSans.length + 1,
         },
+        hoverShapes: null,
+        pinnedTokenKey: null,
+        qaPreview: EMPTY_QA_PREVIEW,
       });
     } else {
       set({
         mode: 'SANDBOX',
         storyboard: { ...state.storyboard, isAutoPlaying: false },
         sandbox: {
-          originMode: state.mode,
+          originMode: state.mode === 'SANDBOX' ? state.sandbox.originMode : state.mode,
           movesSan: [move.san],
           fens: [view.fen, chess.fen()],
           lastMoves: [view.lastMove, [move.from as Key, move.to as Key]],
           cursor: 1,
         },
+        hoverShapes: null,
+        pinnedTokenKey: null,
+        qaPreview: EMPTY_QA_PREVIEW,
       });
     }
   },
@@ -456,6 +528,8 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
       const next = Math.max(0, Math.min(maxIdx, state.sandbox.cursor + delta));
       return {
         sandbox: { ...state.sandbox, cursor: next },
+        hoverShapes: null,
+        pinnedTokenKey: null,
       };
     });
   },
@@ -463,13 +537,15 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
   returnToMainline: () => {
     const state = get();
     const comm = state.commentaryByPly[state.currentPly];
-    // 若当前步本身是关键步且存在 Beat 0 (after_move)，回到实战走完后的 Beat 0；否则回 MAINLINE
     if (comm && comm.tier === 'critical' && comm.beats.length > 0) {
       const diagBeat = comm.beats.find((b) => b.anchor === 'after_move') ?? comm.beats[0];
       set({
         mode: 'STORYBOARD',
         storyboard: buildBeatVariation(state.plies, state.currentPly, diagBeat),
         sandbox: EMPTY_SANDBOX,
+        hoverShapes: null,
+        pinnedTokenKey: null,
+        qaPreview: EMPTY_QA_PREVIEW,
       });
       return;
     }
@@ -477,8 +553,123 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
       mode: 'MAINLINE',
       storyboard: EMPTY_STORYBOARD,
       sandbox: EMPTY_SANDBOX,
+      hoverShapes: null,
+      pinnedTokenKey: null,
+      qaPreview: EMPTY_QA_PREVIEW,
     });
   },
+
+  setHoverShapes: (shapes) => {
+    const state = get();
+    // 若用户点击锁定了某个文本词条，悬停移出时不清空锁定态
+    if (shapes === null && state.pinnedTokenKey !== null) return;
+    set({ hoverShapes: shapes });
+  },
+
+  togglePinnedHover: (tokenKey, shapes) => {
+    const state = get();
+    if (state.pinnedTokenKey === tokenKey) {
+      set({ pinnedTokenKey: null, hoverShapes: null });
+    } else {
+      set({ pinnedTokenKey: tokenKey, hoverShapes: shapes });
+    }
+  },
+
+  clearHoverShapes: () => set({ hoverShapes: null, pinnedTokenKey: null }),
+
+  openQaPreview: (messageId, resp) => {
+    const anchorFen = resp.variation_anchor_fen || resp.anchor_fen;
+    const fens: string[] = [anchorFen];
+    const lastMoves: ([Key, Key] | undefined)[] = [undefined];
+    const validSans: string[] = [];
+
+    if (resp.variation_moves.length > 0) {
+      const chess = new Chess(anchorFen);
+      for (const san of resp.variation_moves) {
+        try {
+          const mv = chess.move(san);
+          if (!mv) break;
+          validSans.push(mv.san);
+          fens.push(chess.fen());
+          lastMoves.push([mv.from as Key, mv.to as Key]);
+        } catch {
+          break;
+        }
+      }
+    }
+
+    set({
+      storyboard: { ...get().storyboard, isAutoPlaying: false },
+      hoverShapes: null,
+      pinnedTokenKey: null,
+      qaPreview: {
+        active: true,
+        messageId,
+        label: resp.variation_label || '教练问答演示',
+        fens,
+        lastMoves,
+        sans: validSans,
+        cursor: 0,
+        arrows: resp.arrows,
+        highlights: resp.highlights,
+        isAutoPlaying: false,
+      },
+    });
+  },
+
+  stepQaPreview: (delta) => {
+    set((state) => {
+      if (!state.qaPreview.active) return state;
+      const maxIdx = Math.max(0, state.qaPreview.fens.length - 1);
+      const next = Math.max(0, Math.min(maxIdx, state.qaPreview.cursor + delta));
+      return {
+        qaPreview: { ...state.qaPreview, cursor: next, isAutoPlaying: false },
+        hoverShapes: null,
+        pinnedTokenKey: null,
+      };
+    });
+  },
+
+  setQaPreviewCursor: (cursor) => {
+    set((state) => {
+      if (!state.qaPreview.active) return state;
+      const maxIdx = Math.max(0, state.qaPreview.fens.length - 1);
+      return {
+        qaPreview: {
+          ...state.qaPreview,
+          cursor: Math.max(0, Math.min(maxIdx, cursor)),
+          isAutoPlaying: false,
+        },
+        hoverShapes: null,
+        pinnedTokenKey: null,
+      };
+    });
+  },
+
+  toggleQaPreviewAutoPlay: () => {
+    set((state) => {
+      if (!state.qaPreview.active) return state;
+      const maxIdx = state.qaPreview.fens.length - 1;
+      if (maxIdx <= 0) return state;
+      if (state.qaPreview.isAutoPlaying) {
+        return { qaPreview: { ...state.qaPreview, isAutoPlaying: false } };
+      }
+      const start = state.qaPreview.cursor >= maxIdx ? 0 : state.qaPreview.cursor;
+      return {
+        qaPreview: { ...state.qaPreview, cursor: start, isAutoPlaying: true },
+        hoverShapes: null,
+        pinnedTokenKey: null,
+      };
+    });
+  },
+
+  stopQaPreviewAutoPlay: () => {
+    set((state) => ({
+      qaPreview: { ...state.qaPreview, isAutoPlaying: false },
+    }));
+  },
+
+  closeQaPreview: () => set({ qaPreview: EMPTY_QA_PREVIEW }),
 }));
 
 // === 纯函数派生视图选择器 ===
@@ -535,7 +726,7 @@ export interface DerivedBoardView {
   autoShapes: DrawShape[];
   isDeviatedFromMainline: boolean;
   bannerText: string | null;
-  bannerTone: 'branch' | 'remedy' | 'sandbox' | null;
+  bannerTone: 'branch' | 'remedy' | 'sandbox' | 'qa' | null;
 }
 
 export function selectBoardView(state: ReviewStoreState): DerivedBoardView {
@@ -545,19 +736,55 @@ export function selectBoardView(state: ReviewStoreState): DerivedBoardView {
   const mainLastMove: [Key, Key] | undefined =
     snap?.from_sq && snap?.to_sq ? [snap.from_sq as Key, snap.to_sq as Key] : undefined;
 
-  // 1. 自由试下沙盒模式
-  if (state.mode === 'SANDBOX' && state.sandbox.fens.length > 0) {
-    const fen = state.sandbox.fens[state.sandbox.cursor] ?? mainFen;
-    const lastMove = state.sandbox.lastMoves[state.sandbox.cursor];
+  const applyHoverOverlay = (
+    baseShapes: DrawShape[],
+    badgeShape?: DrawShape
+  ): DrawShape[] => {
+    if (state.hoverShapes && state.hoverShapes.length > 0) {
+      return badgeShape ? [...state.hoverShapes, badgeShape] : state.hoverShapes;
+    }
+    return badgeShape ? [...baseShapes, badgeShape] : baseShapes;
+  };
+
+  // 0. 教练问答支线试看覆盖层（优先级最高，点击“退出试看”或切步即归位）
+  if (state.qaPreview.active && state.qaPreview.fens.length > 0) {
+    const qp = state.qaPreview;
+    const fen = qp.fens[qp.cursor] ?? mainFen;
+    const lastMove = qp.lastMoves[qp.cursor];
     const { turnColor, dests } = computeLegalDests(fen);
+    const baseShapes =
+      qp.cursor === 0 ? toDrawShapes(qp.arrows, qp.highlights) : [];
     return {
       fen,
       lastMove,
       turnColor,
       dests,
-      autoShapes: [],
+      autoShapes: applyHoverOverlay(baseShapes),
       isDeviatedFromMainline: true,
-      bannerText: `自由试下沙盒（已探索 ${state.sandbox.cursor}/${state.sandbox.movesSan.length} 步）`,
+      bannerText:
+        qp.sans.length > 0
+          ? `${qp.label}（第 ${qp.cursor}/${qp.sans.length} 步）`
+          : qp.label,
+      bannerTone: 'qa',
+    };
+  }
+
+  // 1. 自由试下沙盒模式
+  if (state.mode === 'SANDBOX' && state.sandbox.fens.length > 0) {
+    const fen = state.sandbox.fens[state.sandbox.cursor] ?? mainFen;
+    const lastMove = state.sandbox.lastMoves[state.sandbox.cursor];
+    const { turnColor, dests } = computeLegalDests(fen);
+    const seqText = state.sandbox.movesSan.slice(0, state.sandbox.cursor).join(' ');
+    return {
+      fen,
+      lastMove,
+      turnColor,
+      dests,
+      autoShapes: applyHoverOverlay([]),
+      isDeviatedFromMainline: true,
+      bannerText: seqText
+        ? `自由试下：${seqText}`
+        : `自由试下沙盒（${state.sandbox.cursor}/${state.sandbox.movesSan.length} 步）`,
       bannerTone: 'sandbox',
     };
   }
@@ -565,7 +792,7 @@ export function selectBoardView(state: ReviewStoreState): DerivedBoardView {
   const fact = state.factsByPly[state.currentPly];
   const comm = state.commentaryByPly[state.currentPly];
 
-  // 2. 分镜导演模式（含支线推演与 before_move 锚点对比）
+  // 2. 分镜导演模式
   if (state.mode === 'STORYBOARD' && comm && comm.beats.length > 0) {
     const beat = comm.beats[state.storyboard.beatIndex] ?? comm.beats[0];
     const sb = state.storyboard;
@@ -585,18 +812,17 @@ export function selectBoardView(state: ReviewStoreState): DerivedBoardView {
     } else if (beat.apply_shapes_at === 'variation_end' && atEnd) {
       shapes = toDrawShapes(beat.arrows, beat.highlights);
     } else if (atAnchor && beat.arrows.length > 0) {
-      // 若定格在支线起点且 beat 原本配置在终点画箭头，在起点轻轻提示首步方向
       shapes = toDrawShapes(beat.arrows.slice(0, 1), beat.highlights.slice(0, 1));
     }
 
-    // 仅当定格在实战走后盘面时展示棋盘着法分类角标
     const isOnMainPostBoard = beat.anchor === 'after_move' && atAnchor;
-    if (isOnMainPostBoard && fact && snap?.to_sq) {
-      shapes.push({
-        orig: snap.to_sq as Key,
-        customSvg: { html: buildCategoryBadgeSvg(fact.category) },
-      });
-    }
+    const badgeShape: DrawShape | undefined =
+      isOnMainPostBoard && fact && snap?.to_sq
+        ? {
+            orig: snap.to_sq as Key,
+            customSvg: { html: buildCategoryBadgeSvg(fact.category) },
+          }
+        : undefined;
 
     const isDeviated = beat.anchor === 'before_move' || sb.variationCursor > 0;
     let bannerText: string | null = null;
@@ -617,7 +843,7 @@ export function selectBoardView(state: ReviewStoreState): DerivedBoardView {
       lastMove,
       turnColor,
       dests,
-      autoShapes: shapes,
+      autoShapes: applyHoverOverlay(shapes, badgeShape),
       isDeviatedFromMainline: isDeviated,
       bannerText,
       bannerTone,
@@ -627,11 +853,11 @@ export function selectBoardView(state: ReviewStoreState): DerivedBoardView {
   // 3. 主线常规浏览模式
   const { turnColor, dests } = computeLegalDests(mainFen);
   let shapes: DrawShape[] = [];
+  let badgeShape: DrawShape | undefined;
   if (state.currentPly > 0) {
     if (comm) {
       shapes = toDrawShapes(comm.arrows, comm.highlights);
     } else if (fact) {
-      // LLM 尚未抵达该步时，直接先呈现确定性候选箭头（柔和蓝色/绿/红）
       shapes = toDrawShapes(
         fact.candidate_arrows.slice(0, 2).map((a) => ({
           orig: a.orig,
@@ -642,10 +868,10 @@ export function selectBoardView(state: ReviewStoreState): DerivedBoardView {
       );
     }
     if (fact && snap?.to_sq && fact.category !== 'good') {
-      shapes.push({
+      badgeShape = {
         orig: snap.to_sq as Key,
         customSvg: { html: buildCategoryBadgeSvg(fact.category) },
-      });
+      };
     }
   }
 
@@ -654,7 +880,7 @@ export function selectBoardView(state: ReviewStoreState): DerivedBoardView {
     lastMove: mainLastMove,
     turnColor,
     dests,
-    autoShapes: shapes,
+    autoShapes: applyHoverOverlay(shapes, badgeShape),
     isDeviatedFromMainline: false,
     bannerText: null,
     bannerTone: null,

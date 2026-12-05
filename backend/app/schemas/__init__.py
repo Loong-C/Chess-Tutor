@@ -31,11 +31,17 @@ from app.schemas.move_fact import (
     TacticalMotifType,
     VariationBranch,
 )
+from app.schemas.qa import (
+    ChatHistoryTurn,
+    PositionAskRequest,
+    PositionAskResponse,
+)
 
 __all__ = [
     "ArrowBrush",
     "BoardArrow",
     "CandidateArrow",
+    "ChatHistoryTurn",
     "ChunkSummary",
     "CommentaryTier",
     "GameDetailResponse",
@@ -52,6 +58,8 @@ __all__ = [
     "MoveIntentType",
     "OpeningInfo",
     "PlySnapshot",
+    "PositionAskRequest",
+    "PositionAskResponse",
     "PrioritizeRequest",
     "SampleGameSummary",
     "SquareHighlight",

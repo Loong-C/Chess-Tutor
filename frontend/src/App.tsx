@@ -3,7 +3,9 @@ import {
   CheckCircle2,
   DatabaseZap,
   FolderOpen,
+  ListOrdered,
   Loader2,
+  MessageCircleQuestion,
   RefreshCw,
   Sparkles,
 } from 'lucide-react';
@@ -11,6 +13,7 @@ import {
 import { ChessboardView } from './components/BoardStage/ChessboardView';
 import { EvalBar } from './components/BoardStage/EvalBar';
 import { ModeBanner } from './components/BoardStage/ModeBanner';
+import { AskCoachPanel } from './components/CoachStage/AskCoachPanel';
 import { CoachPanel } from './components/CoachStage/CoachPanel';
 import { MainControls } from './components/Navigation/MainControls';
 import { MoveList } from './components/Navigation/MoveList';
@@ -37,6 +40,10 @@ export default function App() {
   const [isImportOpen, setIsImportOpen] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
+  const [quickAskRequest, setQuickAskRequest] = useState<{
+    nonce: number;
+    prompt: string;
+  } | null>(null);
 
   const sseCleanupRef = useRef<(() => void) | null>(null);
 
@@ -52,14 +59,13 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  // 清理 SSE 连接
   useEffect(() => {
     return () => {
       sseCleanupRef.current?.();
     };
   }, []);
 
-  // 单一受控定时器驱动支线自动演示（任何模式切换/翻页都会安全销毁，绝不泄漏）
+  // 驱动分镜支线自动演示定时器
   useEffect(() => {
     if (store.mode !== 'STORYBOARD' || !store.storyboard.isAutoPlaying) return;
     const maxIdx = store.storyboard.variationFens.length - 1;
@@ -89,6 +95,38 @@ export default function App() {
     store.storyboard.variationCursor,
     store.storyboard.variationFens.length,
     store.stopVariationAutoPlay,
+  ]);
+
+  // 驱动问答支线试看自动演示定时器
+  useEffect(() => {
+    if (!store.qaPreview.active || !store.qaPreview.isAutoPlaying) return;
+    const maxIdx = store.qaPreview.fens.length - 1;
+    if (store.qaPreview.cursor >= maxIdx) {
+      store.stopQaPreviewAutoPlay();
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      const latest = useReviewStore.getState();
+      if (!latest.qaPreview.active || !latest.qaPreview.isAutoPlaying) return;
+      const next = latest.qaPreview.cursor + 1;
+      const end = latest.qaPreview.fens.length - 1;
+      useReviewStore.setState({
+        qaPreview: {
+          ...latest.qaPreview,
+          cursor: Math.min(next, end),
+          isAutoPlaying: next < end,
+        },
+      });
+    }, 880);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    store.qaPreview.active,
+    store.qaPreview.isAutoPlaying,
+    store.qaPreview.cursor,
+    store.qaPreview.fens.length,
+    store.stopQaPreviewAutoPlay,
   ]);
 
   // 全局复盘键盘快捷键
@@ -159,9 +197,23 @@ export default function App() {
     [selectedPersona]
   );
 
+  const handleAskAboutSandbox = useCallback(() => {
+    const latest = useReviewStore.getState();
+    const seq = latest.sandbox.movesSan.slice(0, latest.sandbox.cursor).join(' ');
+    latest.setRightLowerTab('ask');
+    setQuickAskRequest({
+      nonce: Date.now(),
+      prompt: seq
+        ? `为什么这里走 ${seq} 行还是不行？对手最强会怎么应对？`
+        : '请点评我刚才试下的这步棋好不好？',
+    });
+  }, []);
+
   const currentFact = store.factsByPly[store.currentPly];
   const currentCommentary = store.commentaryByPly[store.currentPly];
   const currentSnap = store.plies[store.currentPly];
+  const beforeMoveFen =
+    store.currentPly > 0 ? store.plies[store.currentPly - 1]?.fen : undefined;
 
   const topPlayer =
     store.orientation === 'white'
@@ -245,6 +297,11 @@ export default function App() {
             bannerTone={boardView.bannerTone}
             canUndoSandbox={store.mode === 'SANDBOX' && store.sandbox.cursor > 0}
             onUndoSandbox={() => store.stepSandbox(-1)}
+            onAskAboutSandbox={
+              store.mode === 'SANDBOX' && store.sandbox.cursor > 0
+                ? handleAskAboutSandbox
+                : undefined
+            }
             onReturnToMainline={store.returnToMainline}
           />
 
@@ -320,7 +377,7 @@ export default function App() {
           </div>
         </section>
 
-        {/* 右栏：胜率曲线 + AI 教练分镜舞台 + 主线棋谱 + 控制栏 */}
+        {/* 右栏：胜率曲线 + AI 教练分镜舞台 + [主线棋谱 / 问教练] 双标签容器 + 控制栏 */}
         <section className="flex min-h-[540px] flex-col gap-3 overflow-hidden lg:h-[calc(100vh-5.5rem)]">
           <WinRateChart
             totalPlies={store.totalPlies}
@@ -333,6 +390,8 @@ export default function App() {
           <CoachPanel
             headers={store.headers}
             currentPly={store.currentPly}
+            boardFen={boardView.fen}
+            beforeMoveFen={beforeMoveFen}
             snap={currentSnap}
             fact={currentFact}
             commentary={currentCommentary}
@@ -345,14 +404,59 @@ export default function App() {
             onToggleAutoPlay={store.toggleVariationAutoPlay}
             onReturnToMainline={store.returnToMainline}
             onNextMainline={() => store.stepMainline(1)}
+            onOpenAskCoach={() => store.setRightLowerTab('ask')}
+            compact={store.rightLowerTab === 'ask' && store.currentPly > 0}
+            onExpandFromCompact={() => store.setRightLowerTab('moves')}
           />
 
-          <MoveList
-            plies={store.plies}
-            factsByPly={store.factsByPly}
-            currentPly={store.currentPly}
-            onSelectPly={store.goToPly}
-          />
+          {/* 右栏下半部：主线棋谱 与 交互式「问教练」无缝切换 */}
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-slate-800 bg-[#151a22]">
+            <div className="flex shrink-0 items-center justify-between border-b border-slate-800/80 px-2 py-1.5">
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => store.setRightLowerTab('moves')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                    store.rightLowerTab === 'moves'
+                      ? 'bg-slate-800 text-slate-100 shadow-sm'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <ListOrdered className="h-3.5 w-3.5" />
+                  主线棋谱
+                </button>
+                <button
+                  type="button"
+                  onClick={() => store.setRightLowerTab('ask')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                    store.rightLowerTab === 'ask'
+                      ? 'bg-sky-500/20 text-sky-200 ring-1 ring-sky-500/40'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <MessageCircleQuestion className="h-3.5 w-3.5" />
+                  问教练
+                  {store.mode === 'SANDBOX' && store.sandbox.cursor > 0 && (
+                    <span className="h-1.5 w-1.5 rounded-full bg-cyan-400" />
+                  )}
+                </button>
+              </div>
+              <span className="pr-1 font-mono text-[11px] text-slate-500">
+                {store.currentPly} / {Math.max(0, store.plies.length - 1)} 半回合
+              </span>
+            </div>
+
+            {store.rightLowerTab === 'moves' ? (
+              <MoveList
+                plies={store.plies}
+                factsByPly={store.factsByPly}
+                currentPly={store.currentPly}
+                onSelectPly={store.goToPly}
+              />
+            ) : (
+              <AskCoachPanel quickAskRequest={quickAskRequest} />
+            )}
+          </div>
 
           <MainControls
             currentPly={store.currentPly}

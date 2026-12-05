@@ -9,6 +9,7 @@ import {
   Eye,
   EyeOff,
   Loader2,
+  MessageCircleQuestion,
   Pause,
   Play,
   Sparkles,
@@ -21,10 +22,13 @@ import {
   type MoveFact,
   type PlySnapshot,
 } from '../../types/chess';
+import { ChessRichText } from './ChessRichText';
 
 interface CoachPanelProps {
   headers: GameHeaders | null;
   currentPly: number;
+  boardFen: string;
+  beforeMoveFen?: string;
   snap?: PlySnapshot;
   fact?: MoveFact;
   commentary?: MoveCommentary;
@@ -44,6 +48,9 @@ interface CoachPanelProps {
   onToggleAutoPlay: () => void;
   onReturnToMainline: () => void;
   onNextMainline: () => void;
+  onOpenAskCoach: () => void;
+  compact?: boolean;
+  onExpandFromCompact?: () => void;
 }
 
 const PURPOSE_BADGE: Record<string, { label: string; cls: string }> = {
@@ -59,6 +66,8 @@ const PURPOSE_BADGE: Record<string, { label: string; cls: string }> = {
 export function CoachPanel({
   headers,
   currentPly,
+  boardFen,
+  beforeMoveFen,
   snap,
   fact,
   commentary,
@@ -71,6 +80,9 @@ export function CoachPanel({
   onToggleAutoPlay,
   onReturnToMainline,
   onNextMainline,
+  onOpenAskCoach,
+  compact = false,
+  onExpandFromCompact,
 }: CoachPanelProps) {
   const [showSymbolicDebug, setShowSymbolicDebug] = useState(false);
 
@@ -123,6 +135,37 @@ export function CoachPanel({
     : `Ply ${currentPly}`;
 
   const catMeta = fact ? CATEGORY_META[fact.category] : null;
+
+  // 当「问教练」标签激活时，自动折叠为单行精简摘要，为下方对话窗口腾出充裕阅读空间
+  if (compact && currentPly > 0) {
+    return (
+      <div className="flex shrink-0 items-center justify-between gap-2 rounded-xl border border-slate-800 bg-[#151a22] px-3.5 py-2.5">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="shrink-0 font-mono text-sm font-bold text-slate-100">{moveLabel}</span>
+          {catMeta && (
+            <span
+              className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${catMeta.bg} ${catMeta.color}`}
+            >
+              <span>{catMeta.symbol}</span>
+              <span>{catMeta.label}</span>
+            </span>
+          )}
+          {commentary?.headline && (
+            <span className="truncate text-xs text-slate-400">{commentary.headline}</span>
+          )}
+        </div>
+        {onExpandFromCompact && (
+          <button
+            type="button"
+            onClick={onExpandFromCompact}
+            className="shrink-0 rounded-md border border-slate-700/80 bg-slate-800/80 px-2 py-1 text-[11px] font-medium text-slate-300 transition hover:bg-slate-700 hover:text-white"
+          >
+            展开讲解
+          </button>
+        )}
+      </div>
+    );
+  }
   const activeBeat =
     commentary?.tier === 'critical' && commentary.beats.length > 0
       ? commentary.beats[storyboard.beatIndex] ?? commentary.beats[0]
@@ -204,10 +247,23 @@ export function CoachPanel({
       ) : commentary.tier === 'concise' ? (
         /* === 常规 / 开局步精简点评卡片 === */
         <div className="space-y-2.5">
-          <p className="text-[15px] leading-relaxed text-slate-100">{commentary.headline}</p>
+          <p className="text-[15px] leading-relaxed text-slate-100">
+            <ChessRichText
+              text={commentary.headline}
+              boardFen={boardFen}
+              beforeMoveFen={beforeMoveFen}
+              contextId={`ply-${currentPly}-headline`}
+            />
+          </p>
           {fact && !fact.is_top_engine_choice && fact.category === 'inaccuracy' && (
             <div className="text-xs text-slate-400">
-              引擎更推荐：<span className="font-mono font-semibold text-emerald-400">{fact.best_move_san}</span>
+              引擎更推荐：
+              <ChessRichText
+                text={fact.best_move_san}
+                boardFen={beforeMoveFen || boardFen}
+                beforeMoveFen={beforeMoveFen}
+                contextId={`ply-${currentPly}-best`}
+              />
             </div>
           )}
         </div>
@@ -216,7 +272,12 @@ export function CoachPanel({
         <div className="space-y-3">
           {/* 顶部总纲 */}
           <p className="text-sm font-medium leading-relaxed text-slate-200">
-            {commentary.headline}
+            <ChessRichText
+              text={commentary.headline}
+              boardFen={boardFen}
+              beforeMoveFen={beforeMoveFen}
+              contextId={`ply-${currentPly}-crit-headline`}
+            />
           </p>
 
           {/* 分镜幕次切换器 (Beat Stepper Tabs) */}
@@ -265,7 +326,14 @@ export function CoachPanel({
                 </span>
               </div>
 
-              <p className="text-[14.5px] leading-relaxed text-slate-100">{activeBeat.text}</p>
+              <p className="text-[14.5px] leading-relaxed text-slate-100">
+                <ChessRichText
+                  text={activeBeat.text}
+                  boardFen={boardFen}
+                  beforeMoveFen={beforeMoveFen}
+                  contextId={`ply-${currentPly}-beat-${activeBeat.beat_index}`}
+                />
+              </p>
 
               {/* 支线变化交互式推演控制器（默认定格等待玩家手动点击播放或步进） */}
               {hasVariation && (
@@ -421,6 +489,19 @@ export function CoachPanel({
           )}
         </div>
       )}
+
+      {/* 底部轻量交互提示 + 向教练提问快捷入口 */}
+      <div className="flex items-center justify-between gap-2 border-t border-slate-800/70 pt-2 text-[11px] text-slate-500">
+        <span>悬停上方带下划线的着法/格名可在棋盘实时高亮</span>
+        <button
+          type="button"
+          onClick={onOpenAskCoach}
+          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-700/80 bg-slate-800/70 px-2 py-1 text-[11px] font-medium text-sky-300 transition hover:border-sky-500/50 hover:bg-sky-500/15 hover:text-sky-200"
+        >
+          <MessageCircleQuestion className="h-3.5 w-3.5" />
+          问教练这步
+        </button>
+      </div>
 
       {/* 可选折叠：确定性引擎与语义提取事实面板（方便校验“零幻觉”依据） */}
       {showSymbolicDebug && fact && (
