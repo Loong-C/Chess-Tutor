@@ -1,5 +1,5 @@
-# Secrets & local API keys
-api/
+# Secrets & local API keys (anchored to repo root so backend/app/api/ is tracked!)
+/api/
 .env
 .env.local
 .env.*.local
