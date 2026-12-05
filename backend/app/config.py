@@ -26,10 +26,12 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # === LLM 配置 ===
+    # === LLM 配置（支持 DeepSeek 与 Google Gemini 多模型切换）===
     DEEPSEEK_API_KEY: str = ""
     LLM_BASE_URL: str = "https://api.deepseek.com"
     LLM_MODEL: str = "deepseek-flash"
+    GEMINI_API_KEY: str = ""
+    GEMINI_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
     LLM_THINKING_ENABLED: bool = True
     LLM_DEFAULT_REASONING_EFFORT: Literal["low", "medium", "high"] = "low"
     LLM_CRITICAL_REASONING_EFFORT: Literal["low", "medium", "high"] = "medium"
@@ -50,16 +52,29 @@ class Settings(BaseSettings):
     CACHE_DIR: str = str(BACKEND_DIR / ".cache" / "games")
     CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
 
+    def _read_local_key_file(self, filename: str) -> str:
+        key_file = PROJECT_ROOT / "api" / filename
+        if not key_file.exists():
+            return ""
+        raw = key_file.read_text(encoding="utf-8").strip()
+        if not raw:
+            return ""
+        # 兼容裸 Key 或 "API_KEY=xxx" 两种本地文本格式
+        if "=" in raw and not raw.startswith(("sk-", "AIza")):
+            return raw.split("=", 1)[-1].strip()
+        return raw
+
     def resolve_api_key(self) -> str:
         """解析 DeepSeek API Key：环境变量优先，缺失时回退读取本地 api/deepseek-api.txt。"""
         if self.DEEPSEEK_API_KEY and self.DEEPSEEK_API_KEY.strip():
             return self.DEEPSEEK_API_KEY.strip()
-        key_file = PROJECT_ROOT / "api" / "deepseek-api.txt"
-        if key_file.exists():
-            raw = key_file.read_text(encoding="utf-8").strip()
-            if raw:
-                return raw
-        return ""
+        return self._read_local_key_file("deepseek-api.txt")
+
+    def resolve_gemini_api_key(self) -> str:
+        """解析 Gemini API Key：环境变量优先，缺失时回退读取本地 api/gemini-api.txt。"""
+        if self.GEMINI_API_KEY and self.GEMINI_API_KEY.strip():
+            return self.GEMINI_API_KEY.strip()
+        return self._read_local_key_file("gemini-api.txt")
 
     def resolve_stockfish_path(self) -> Path:
         """自动解析 Stockfish 可执行文件路径。"""

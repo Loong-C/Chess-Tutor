@@ -44,6 +44,7 @@ class GameSession:
     game_id: str
     pgn_hash: str
     persona: str
+    model: str
     cached: bool
     headers: GameHeaders
     boards: list[chess.Board]
@@ -75,6 +76,7 @@ class GameSession:
         return GameImportResponse(
             game_id=self.game_id,
             pgn_hash=self.pgn_hash,
+            model=self.model,
             cached=self.cached,
             status=self.status,
             total_plies=len(self.moves),
@@ -88,6 +90,7 @@ class GameSession:
         return GameDetailResponse(
             game_id=self.game_id,
             pgn_hash=self.pgn_hash,
+            model=self.model,
             cached=self.cached,
             status=self.status,
             total_plies=len(self.moves),
@@ -197,19 +200,21 @@ class ReviewOrchestrator:
         *,
         force_reanalyze: bool = False,
         persona: str = "gentle_mentor",
+        model: str = "deepseek-flash",
     ) -> GameSession:
         headers, boards, moves, openings, plies = parse_pgn_mainline(pgn_text)
         pgn_hash = compute_game_hash(boards[0].fen(), [m.uci() for m in moves])
         game_id = uuid.uuid4().hex[:12]
 
-        # 检查本地 SHA-256 缓存（0 秒瞬开）
+        # 检查按 (pgn_hash, model, persona) 隔离的本地缓存（0 秒瞬开，且切换模型互不覆盖）
         if not force_reanalyze:
-            cached_rec = self._repo.get_cached(pgn_hash, persona)
+            cached_rec = self._repo.get_cached(pgn_hash, persona, model)
             if cached_rec is not None and len(cached_rec.commentaries) == len(moves):
                 session = GameSession(
                     game_id=game_id,
                     pgn_hash=pgn_hash,
                     persona=persona,
+                    model=model,
                     cached=True,
                     headers=cached_rec.headers,
                     boards=boards,
@@ -227,6 +232,7 @@ class ReviewOrchestrator:
             game_id=game_id,
             pgn_hash=pgn_hash,
             persona=persona,
+            model=model,
             cached=False,
             headers=headers,
             boards=boards,
@@ -306,6 +312,7 @@ class ReviewOrchestrator:
             persona_id=session.persona,
             prev_summary=prev_summary,
             symbolic_context=symbolic_ctx,
+            model_id=session.model,
         )
         session.chunk_summaries[chunk_id] = output.chunk_summary
         for comm in output.commentaries:
@@ -411,6 +418,7 @@ class ReviewOrchestrator:
                     CachedGameRecord(
                         pgn_hash=session.pgn_hash,
                         persona=session.persona,
+                        model=session.model,
                         headers=session.headers,
                         plies=session.plies,
                         facts=session.facts,

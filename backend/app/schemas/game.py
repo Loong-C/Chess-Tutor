@@ -38,11 +38,13 @@ class GameImportRequest(BaseModel):
     pgn: str = Field(..., min_length=2)
     force_reanalyze: bool = False
     persona: str = "gentle_mentor"
+    model: str = "deepseek-flash"
 
 
 class GameImportResponse(BaseModel):
     game_id: str
     pgn_hash: str
+    model: str = "deepseek-flash"
     cached: bool
     status: Literal["queued", "analyzing", "completed", "error"]
     total_plies: int

@@ -149,6 +149,7 @@ export interface PlySnapshot {
 export interface GameImportResponse {
   game_id: string;
   pgn_hash: string;
+  model: string;
   cached: boolean;
   status: 'queued' | 'analyzing' | 'completed' | 'error';
   total_plies: number;
@@ -172,6 +173,15 @@ export interface CoachPersona {
   description: string;
 }
 
+export interface ModelOption {
+  id: string;
+  provider: 'deepseek' | 'gemini';
+  label_zh: string;
+  description: string;
+  available: boolean;
+  is_default: boolean;
+}
+
 export interface ChatHistoryTurn {
   role: 'user' | 'assistant';
   content: string;
@@ -187,6 +197,7 @@ export interface PositionAskRequest {
   sandbox_moves_san: string[];
   question: string;
   persona?: string;
+  model?: string;
   game_context?: string | null;
   history?: ChatHistoryTurn[];
 }

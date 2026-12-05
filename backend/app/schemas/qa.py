@@ -33,6 +33,7 @@ class PositionAskRequest(BaseModel):
     )
     question: str = Field(..., min_length=1, max_length=500)
     persona: str = "gentle_mentor"
+    model: Optional[str] = None
     game_context: Optional[str] = Field(
         None, description="当前对局的轻量背景信息（如开局名、当前回合与实战刚走的招法）"
     )

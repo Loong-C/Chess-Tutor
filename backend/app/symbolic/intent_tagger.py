@@ -153,20 +153,40 @@ def _detect_defend_or_evade(
             continue
         see_a, _ = max_attacker_see_on_square(board_after, sq, opp)
         if see_a < see_b - 50 and see_a <= 50:
+            directly_defends = sq in board_after.attacks(to_sq)
             if att_sq_b == to_sq and board_before.is_capture(move):
-                # 通过直接吃掉进攻子来解围（不要说成“垫子阻断”）
+                # 仅当落子后的棋子几何上确实攻击/看护目标格 sq（如 13...Rxd7 车在 7 线看住 e7 后）时才算“同时保护”，
+                # 否则（如 12. Rxc3 车在 c3 吃掉威胁 d1 后的黑马）只表示“吃掉进攻子解围”，绝不画 c3->d1 伪保护箭头！
+                if directly_defends:
+                    summary = (
+                        f"反吃消除位于 {sq_name(to_sq)} 的进攻子，同时直接保护了{piece_label(piece, sq)}"
+                    )
+                    arrow_orig, arrow_dest = sq_name(to_sq), sq_name(sq)
+                    arrow_reason = f"{sq_name(to_sq)} 保护受攻的 {sq_name(sq)}"
+                else:
+                    summary = (
+                        f"反吃消除位于 {sq_name(to_sq)} 的进攻子，从而解除了对{piece_label(piece, sq)}的威胁"
+                    )
+                    arrow_orig, arrow_dest = sq_name(from_sq), sq_name(to_sq)
+                    arrow_reason = f"吃掉 {sq_name(to_sq)} 进攻子，解除对 {sq_name(sq)} 的威胁"
                 intents.append(
                     IntentFact(
                         intent=MoveIntentType.DEFEND_THREATENED,
                         salience=0.80,
-                        key_squares=[sq_name(to_sq), sq_name(sq)],
-                        fact_summary=(
-                            f"反吃消除位于 {sq_name(to_sq)} 的进攻子，同时化解了对{piece_label(piece, sq)}的威胁"
-                        ),
+                        key_squares=[sq_name(from_sq), sq_name(to_sq), sq_name(sq)],
+                        fact_summary=summary,
+                    )
+                )
+                arrows.append(
+                    CandidateArrow(
+                        id="I_DEF",
+                        orig=arrow_orig,
+                        dest=arrow_dest,
+                        brush=ArrowBrush.INTENT_BLUE,
+                        reason=arrow_reason,
                     )
                 )
             else:
-                directly_defends = sq in board_after.attacks(to_sq)
                 action_word = "新增保护，看住了" if directly_defends else "挡在对手的进攻路线上，护住了"
                 intents.append(
                     IntentFact(
@@ -179,15 +199,19 @@ def _detect_defend_or_evade(
                         ),
                     )
                 )
-            arrows.append(
-                CandidateArrow(
-                    id="I_DEF",
-                    orig=sq_name(to_sq),
-                    dest=sq_name(sq),
-                    brush=ArrowBrush.INTENT_BLUE,
-                    reason=f"{sq_name(to_sq)} 保护受攻的 {sq_name(sq)}",
+                arrows.append(
+                    CandidateArrow(
+                        id="I_DEF",
+                        orig=sq_name(to_sq),
+                        dest=sq_name(sq),
+                        brush=ArrowBrush.INTENT_BLUE,
+                        reason=(
+                            f"{sq_name(to_sq)} 保护受攻的 {sq_name(sq)}"
+                            if directly_defends
+                            else f"{sq_name(to_sq)} 挡住攻击路线护住 {sq_name(sq)}"
+                        ),
+                    )
                 )
-            )
             break
 
     return intents, arrows

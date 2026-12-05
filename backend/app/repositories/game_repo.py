@@ -22,12 +22,13 @@ from app.schemas.move_fact import MoveFact
 logger = logging.getLogger(__name__)
 
 # 升级解说提示词或语义提取算法时递增版本号，自动淘汰旧版缓存
-CACHE_SCHEMA_VERSION = "v3"
+CACHE_SCHEMA_VERSION = "v4"
 
 
 class CachedGameRecord(BaseModel):
     pgn_hash: str
     persona: str
+    model: str = "deepseek-flash"
     headers: GameHeaders
     plies: list[PlySnapshot]
     facts: dict[int, MoveFact]
@@ -35,7 +36,9 @@ class CachedGameRecord(BaseModel):
 
 
 class GameRepository(Protocol):
-    def get_cached(self, pgn_hash: str, persona: str) -> Optional[CachedGameRecord]: ...
+    def get_cached(
+        self, pgn_hash: str, persona: str, model: str = "deepseek-flash"
+    ) -> Optional[CachedGameRecord]: ...
     def save_cached(self, record: CachedGameRecord) -> None: ...
 
 
@@ -52,14 +55,17 @@ class LocalJsonGameRepository:
         if self._enabled:
             self._dir.mkdir(parents=True, exist_ok=True)
 
-    def _file_path(self, pgn_hash: str, persona: str) -> Path:
+    def _file_path(self, pgn_hash: str, persona: str, model: str = "deepseek-flash") -> Path:
         safe_persona = "".join(c for c in persona if c.isalnum() or c in ("_", "-")) or "default"
-        return self._dir / f"{pgn_hash}_{safe_persona}_{CACHE_SCHEMA_VERSION}.json"
+        safe_model = "".join(c for c in model if c.isalnum() or c in ("_", "-", ".")) or "default"
+        return self._dir / f"{pgn_hash}_{safe_model}_{safe_persona}_{CACHE_SCHEMA_VERSION}.json"
 
-    def get_cached(self, pgn_hash: str, persona: str) -> Optional[CachedGameRecord]:
+    def get_cached(
+        self, pgn_hash: str, persona: str, model: str = "deepseek-flash"
+    ) -> Optional[CachedGameRecord]:
         if not self._enabled:
             return None
-        path = self._file_path(pgn_hash, persona)
+        path = self._file_path(pgn_hash, persona, model)
         if not path.exists():
             return None
         try:
@@ -74,7 +80,7 @@ class LocalJsonGameRepository:
             return
         try:
             self._dir.mkdir(parents=True, exist_ok=True)
-            path = self._file_path(record.pgn_hash, record.persona)
+            path = self._file_path(record.pgn_hash, record.persona, record.model)
             path.write_text(
                 record.model_dump_json(indent=None),
                 encoding="utf-8",

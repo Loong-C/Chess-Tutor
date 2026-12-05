@@ -468,12 +468,14 @@ def detect_hanging_pieces(
     facts: list[TacticalFact] = []
     arrows: list[CandidateArrow] = []
 
+    pv_first_move: Optional[chess.Move] = None
     pv_first_dest: Optional[chess.Square] = None
     if post_pv_uci:
         try:
-            pv0 = chess.Move.from_uci(post_pv_uci[0])
-            pv_first_dest = pv0.to_square
+            pv_first_move = chess.Move.from_uci(post_pv_uci[0])
+            pv_first_dest = pv_first_move.to_square
         except ValueError:
+            pv_first_move = None
             pv_first_dest = None
 
     min_see_threshold = 90 if is_error_move else 200
@@ -489,6 +491,15 @@ def detect_hanging_pieces(
         # 若不是错误步（例如正常弃子），仅在对手 PV 第一手真的去吃该子且非妙手时报告
         if not is_error_move and sq != pv_first_dest:
             continue
+
+        # 关键对齐：若引擎惩罚首步 pv_first_move 实际吃的就是 sq（如 Qxe5+ 而非 d4xe5），
+        # 优先采用引擎实际用来吃子的棋子作为 att_sq，避免同时提及“d4 兵吃”与“Qxe5+”导致模型串味！
+        if (
+            pv_first_move is not None
+            and pv_first_dest == sq
+            and pv_first_move in board_after.legal_moves
+        ):
+            att_sq = pv_first_move.from_square
 
         # 提高与引擎惩罚首步吻合的悬子权重
         priority_score = see_val + (500 if sq == pv_first_dest else 0)
@@ -525,8 +536,18 @@ def detect_hanging_pieces(
     return facts, arrows
 
 
-def detect_back_rank_weakness(board: chess.Board, color: chess.Color) -> Optional[TacticalFact]:
-    """检测某方王是否存在典型底线杀隐患（王在底线、前排 3 格全被阻挡/封锁且敌有车/后）。"""
+def detect_back_rank_weakness(
+    board: chess.Board,
+    color: chess.Color,
+    *,
+    post_pv_uci: Optional[list[str]] = None,
+) -> Optional[TacticalFact]:
+    """
+    检测某方王是否存在与当前失误直接相关的底线杀隐患：
+    - 王在底线且前排 3 格均无逃生格；
+    - 必须经过相关性校验：对手要么当下即可直接底线将军，要么在惩罚主变 post_pv_uci 前 5 步内
+      实际以车/后切入底线将军或将死（防止在无关中局失误上泛滥误报“底线杀风险”）。
+    """
     king_sq = board.king(color)
     if king_sq is None:
         return None
@@ -553,12 +574,51 @@ def detect_back_rank_weakness(board: chess.Board, color: chess.Color) -> Optiona
     if escape_available:
         return None
 
+    # 相关性门控：确认对手真有底线切入威胁（立刻可底线将军，或惩罚主变里车/后切入底线将军）
+    back_rank_exploited = False
+    if board.turn == opp:
+        for mv in board.legal_moves:
+            p = board.piece_at(mv.from_square)
+            if (
+                p is not None
+                and p.piece_type in (chess.ROOK, chess.QUEEN)
+                and chess.square_rank(mv.to_square) == back_rank
+                and board.gives_check(mv)
+            ):
+                back_rank_exploited = True
+                break
+
+    if not back_rank_exploited and post_pv_uci:
+        probe = board.copy(stack=False)
+        for uci_tok in post_pv_uci[:5]:
+            try:
+                mv = chess.Move.from_uci(uci_tok)
+            except ValueError:
+                break
+            if mv not in probe.legal_moves:
+                break
+            mover_p = probe.piece_at(mv.from_square)
+            gives_chk = probe.gives_check(mv)
+            probe.push(mv)
+            if (
+                mover_p is not None
+                and mover_p.color == opp
+                and mover_p.piece_type in (chess.ROOK, chess.QUEEN)
+                and chess.square_rank(mv.to_square) == back_rank
+                and gives_chk
+            ):
+                back_rank_exploited = True
+                break
+
+    if not back_rank_exploited:
+        return None
+
     return TacticalFact(
         motif=TacticalMotifType.BACK_RANK_WEAKNESS,
         side="opponent",
         triggered_in="played_board",
         target_squares=[sq_name(king_sq)],
-        fact_summary=f"{SIDE_ZH[color]}的王被困在底线 {sq_name(king_sq)} 缺乏透气逃生格，存在底线杀风险",
+        fact_summary=f"{SIDE_ZH[color]}的王被困在底线 {sq_name(king_sq)} 缺乏透气逃生格，对手可趁机切入底线制造底线杀",
     )
 
 

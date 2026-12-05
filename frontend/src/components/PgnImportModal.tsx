@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { BookMarked, Loader2, RefreshCw, Sparkles, Upload, X } from 'lucide-react';
 
-import type { CoachPersona, SampleGameSummary } from '../types/chess';
+import type { CoachPersona, ModelOption, SampleGameSummary } from '../types/chess';
 
 interface PgnImportModalProps {
   isOpen: boolean;
@@ -9,9 +9,12 @@ interface PgnImportModalProps {
   samples: SampleGameSummary[];
   personas: CoachPersona[];
   selectedPersona: string;
+  models: ModelOption[];
+  selectedModel: string;
   isSubmitting: boolean;
   errorMsg: string | null;
   onSelectPersona: (id: string) => void;
+  onSelectModel: (id: string) => void;
   onClose: () => void;
   onSubmitPgn: (pgn: string, forceReanalyze: boolean) => void;
 }
@@ -22,9 +25,12 @@ export function PgnImportModal({
   samples,
   personas,
   selectedPersona,
+  models,
+  selectedModel,
   isSubmitting,
   errorMsg,
   onSelectPersona,
+  onSelectModel,
   onClose,
   onSubmitPgn,
 }: PgnImportModalProps) {
@@ -45,7 +51,7 @@ export function PgnImportModal({
             <div>
               <h2 className="text-base font-bold text-slate-100">导入棋谱开始 AI 逐步复盘</h2>
               <p className="text-xs text-slate-400">
-                Stockfish 引擎 + 确定性战术语义提取 + deepseek-flash 分镜导演
+                Stockfish 引擎 + 确定性战术语义提取 + 多模型分镜导演（DeepSeek / Gemini）
               </p>
             </div>
           </div>
@@ -114,21 +120,39 @@ export function PgnImportModal({
             />
           </div>
 
-          {/* 教练人格选择与缓存控制 */}
+          {/* 模型选择、教练人格与缓存控制 */}
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-[#11161d] px-3.5 py-2.5">
-            <div className="flex items-center gap-2 text-xs">
-              <span className="text-slate-400">教练人格：</span>
-              <select
-                value={selectedPersona}
-                onChange={(e) => onSelectPersona(e.target.value)}
-                className="rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none"
-              >
-                {personas.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name_zh}
-                  </option>
-                ))}
-              </select>
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <div className="flex items-center gap-1.5">
+                <span className="text-slate-400">AI 模型：</span>
+                <select
+                  value={selectedModel}
+                  onChange={(e) => onSelectModel(e.target.value)}
+                  className="rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none"
+                >
+                  {models.map((m) => (
+                    <option key={m.id} value={m.id} disabled={!m.available}>
+                      {m.label_zh}
+                      {!m.available ? ' (未配置 Key)' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <span className="text-slate-400">教练人格：</span>
+                <select
+                  value={selectedPersona}
+                  onChange={(e) => onSelectPersona(e.target.value)}
+                  className="rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none"
+                >
+                  {personas.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name_zh}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
 
             <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-slate-400 hover:text-slate-200">

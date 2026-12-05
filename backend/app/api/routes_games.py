@@ -9,6 +9,7 @@ from sse_starlette.sse import EventSourceResponse
 
 from app.config import get_settings
 from app.director.personas import list_personas
+from app.director.providers import list_available_models
 from app.director.qa_service import get_qa_service
 from app.orchestrator.review_pipeline import get_orchestrator
 from app.schemas.game import (
@@ -31,8 +32,16 @@ async def health_check() -> dict[str, Any]:
         "model": settings.LLM_MODEL,
         "thinking_enabled": settings.LLM_THINKING_ENABLED,
         "api_key_configured": bool(settings.resolve_api_key()),
+        "deepseek_configured": bool(settings.resolve_api_key()),
+        "gemini_configured": bool(settings.resolve_gemini_api_key()),
         "cache_enabled": settings.ENABLE_LOCAL_CACHE,
     }
+
+
+@router.get("/models")
+async def get_models() -> list[dict[str, Any]]:
+    """返回可用的 AI 模型列表（含 DeepSeek 与 Google Gemini 可用状态）。"""
+    return list_available_models()
 
 
 @router.get("/samples", response_model=list[SampleGameSummary])
@@ -58,6 +67,7 @@ async def import_game(req: GameImportRequest) -> GameImportResponse:
             req.pgn,
             force_reanalyze=req.force_reanalyze,
             persona=req.persona,
+            model=req.model,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

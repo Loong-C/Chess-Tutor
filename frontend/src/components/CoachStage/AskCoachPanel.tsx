@@ -109,6 +109,7 @@ export function AskCoachPanel({ quickAskRequest }: AskCoachPanelProps) {
         sandbox_moves_san: sandboxMoves,
         question,
         persona: latest.persona,
+        model: latest.model,
         game_context: `${moveDesc}${openingDesc}`,
         history: currentHistory,
       });

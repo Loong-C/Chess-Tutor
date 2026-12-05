@@ -18,6 +18,12 @@ from app.config import get_settings
 from app.director.llm_client import _extract_json_dict
 from app.director.personas import CoachPersona, get_persona
 from app.director.prompts import compact_fact_for_llm
+from app.director.providers import (
+    ProviderClientPool,
+    build_chat_kwargs,
+    get_provider_pool,
+    resolve_model_spec,
+)
 from app.director.validator import (
     SQ_RE,
     VALID_BRUSHES,
@@ -465,20 +471,16 @@ def _validate_qa_llm_output(
 
 
 class PositionQAService:
-    def __init__(self, pool: Optional[StockfishPool] = None) -> None:
+    def __init__(
+        self,
+        pool: Optional[StockfishPool] = None,
+        provider_pool: Optional[ProviderClientPool] = None,
+    ) -> None:
         self._pool = pool or get_stockfish_pool()
-        settings = get_settings()
-        self._settings = settings
-        api_key = settings.resolve_api_key()
-        self._client: Optional[AsyncOpenAI] = (
-            AsyncOpenAI(
-                api_key=api_key,
-                base_url=settings.LLM_BASE_URL,
-                timeout=float(settings.LLM_TIMEOUT_SECONDS),
-            )
-            if api_key
-            else None
-        )
+        self._settings = get_settings()
+        self._providers = provider_pool or get_provider_pool()
+        # 供单测强制禁用在线 LLM 测兜底链路
+        self._disable_llm = False
 
     async def ask(self, req: PositionAskRequest) -> PositionAskResponse:
         try:
@@ -832,8 +834,10 @@ class PositionQAService:
                 "game_context": req.game_context or "",
             }
 
-        # === 第 3 步：调用 deepseek-flash 生成针对性回答 + 护栏校验 ===
-        if self._client is None:
+        # === 第 3 步：按选中模型调用 DeepSeek / Gemini 生成针对性回答 + 护栏校验 ===
+        spec = resolve_model_spec(req.model)
+        client = None if self._disable_llm else self._providers.get_client(spec.provider)
+        if client is None:
             return _build_deterministic_qa_fallback(
                 analyzed_fact=analyzed_fact,
                 verdict=verdict,
@@ -857,29 +861,22 @@ class PositionQAService:
         )
         messages.append({"role": "user", "content": user_content})
 
-        enable_thinking = self._settings.LLM_THINKING_ENABLED
-        kwargs: dict[str, Any] = {
-            "model": self._settings.LLM_MODEL,
-            "messages": messages,
-            "response_format": {"type": "json_object"},
-            "extra_body": {
-                "thinking": {"type": "enabled" if enable_thinking else "disabled"}
-            },
-        }
-        if enable_thinking:
-            kwargs["reasoning_effort"] = "low"
-        else:
-            kwargs["temperature"] = 0.3
+        kwargs = build_chat_kwargs(
+            spec,
+            messages,
+            reasoning_effort="low",
+            thinking_enabled=self._settings.LLM_THINKING_ENABLED,
+        )
 
         raw_dict: Optional[dict[str, Any]] = None
         for attempt in range(2):
             try:
-                resp = await self._client.chat.completions.create(**kwargs)
+                resp = await client.chat.completions.create(**kwargs)
                 raw_dict = _extract_json_dict(resp.choices[0].message.content or "")
                 if raw_dict is not None:
                     break
             except Exception as exc:
-                logger.error("QA LLM call failed (attempt %d): %s", attempt + 1, exc)
+                logger.error("QA LLM call failed (%s, attempt %d): %s", spec.id, attempt + 1, exc)
                 if attempt == 0 and "reasoning_effort" in kwargs:
                     kwargs.pop("reasoning_effort", None)
                     continue

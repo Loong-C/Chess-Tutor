@@ -186,9 +186,11 @@ def analyze_transition(
             ),
         )
 
-    # 额外检查走子方底线弱点（仅在对手车/后具备杀机且非平静开局时）
+    # 额外检查走子方底线弱点（仅当惩罚主变或当前盘面真有底线切入将军威胁时才报告）
     if is_error_move:
-        back_rank = detect_back_rank_weakness(board_after, mover_color)
+        back_rank = detect_back_rank_weakness(
+            board_after, mover_color, post_pv_uci=post_pv_uci
+        )
         if back_rank is not None:
             tactics.append(back_rank)
 

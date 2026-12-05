@@ -20,13 +20,14 @@ import { MoveList } from './components/Navigation/MoveList';
 import { WinRateChart } from './components/Navigation/WinRateChart';
 import { PgnImportModal } from './components/PgnImportModal';
 import {
+  fetchModels,
   fetchPersonas,
   fetchSamples,
   importGame,
   subscribeGameStream,
 } from './services/reviewApi';
 import { selectBoardView, useReviewStore } from './store/useReviewStore';
-import type { CoachPersona, SampleGameSummary } from './types/chess';
+import type { CoachPersona, ModelOption, SampleGameSummary } from './types/chess';
 
 export default function App() {
   const store = useReviewStore();
@@ -37,6 +38,17 @@ export default function App() {
     { id: 'gentle_mentor', name_zh: '温和鼓励型私教', description: '' },
   ]);
   const [selectedPersona, setSelectedPersona] = useState('gentle_mentor');
+  const [models, setModels] = useState<ModelOption[]>([
+    {
+      id: 'deepseek-flash',
+      provider: 'deepseek',
+      label_zh: 'DeepSeek Flash',
+      description: '',
+      available: true,
+      is_default: true,
+    },
+  ]);
+  const [selectedModel, setSelectedModel] = useState('deepseek-flash');
   const [isImportOpen, setIsImportOpen] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
@@ -55,6 +67,15 @@ export default function App() {
     fetchPersonas()
       .then((list) => {
         if (list.length > 0) setPersonas(list);
+      })
+      .catch(() => {});
+    fetchModels()
+      .then((list) => {
+        if (list.length > 0) {
+          setModels(list);
+          const def = list.find((m) => m.is_default && m.available) ?? list.find((m) => m.available);
+          if (def) setSelectedModel(def.id);
+        }
       })
       .catch(() => {});
   }, []);
@@ -171,8 +192,9 @@ export default function App() {
         const res = await importGame(pgn, {
           forceReanalyze,
           persona: selectedPersona,
+          model: selectedModel,
         });
-        useReviewStore.getState().loadGame(res, pgn, selectedPersona);
+        useReviewStore.getState().loadGame(res, pgn, selectedPersona, selectedModel);
         setIsImportOpen(false);
 
         if (res.status !== 'completed') {
@@ -194,7 +216,7 @@ export default function App() {
         setIsSubmitting(false);
       }
     },
-    [selectedPersona]
+    [selectedPersona, selectedModel]
   );
 
   const handleAskAboutSandbox = useCallback(() => {
@@ -241,8 +263,13 @@ export default function App() {
           </span>
         </div>
 
-        {/* 流式分析状态胶囊 */}
+        {/* 流式分析状态胶囊 + 当前模型徽标 */}
         <div className="flex items-center gap-2.5">
+          {store.gameId && (
+            <span className="hidden rounded-md border border-slate-700/80 bg-slate-800/70 px-2 py-1 font-mono text-[11px] text-sky-300 sm:inline-block">
+              {models.find((m) => m.id === store.model)?.label_zh ?? store.model}
+            </span>
+          )}
           {store.gameId && (
             <div className="hidden items-center gap-2 rounded-full border border-slate-800 bg-[#161c26] px-3 py-1 text-xs md:flex">
               {store.status === 'analyzing' ? (
@@ -481,9 +508,12 @@ export default function App() {
         samples={samples}
         personas={personas}
         selectedPersona={selectedPersona}
+        models={models}
+        selectedModel={selectedModel}
         isSubmitting={isSubmitting}
         errorMsg={importError}
         onSelectPersona={setSelectedPersona}
+        onSelectModel={setSelectedModel}
         onClose={() => setIsImportOpen(false)}
         onSubmitPgn={handleImportPgn}
       />

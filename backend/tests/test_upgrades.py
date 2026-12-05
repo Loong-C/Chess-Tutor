@@ -11,6 +11,7 @@ import chess
 import pytest
 
 from app.director.prompts import compact_fact_for_llm
+from app.director.providers import build_chat_kwargs, list_available_models, resolve_model_spec
 from app.director.qa_service import (
     PositionQAService,
     extract_candidate_move_from_question,
@@ -127,6 +128,84 @@ class TestVisualSyncAndPolarity:
         assert "d4" in intents[0].fact_summary
         assert any(a.orig == "c3" and a.dest == "d4" for a in arrows)
 
+    def test_recapture_knight_does_not_emit_fake_rook_protects_queen_arrow(self) -> None:
+        # QGD 12. Rxc3: Black knight on c3 attacked White queen d1; Rook captures c3 (c3 and d1 are NOT on same rank/file!)
+        b_before = chess.Board()
+        for san in (
+            "d4", "d5", "c4", "e6", "Nc3", "Nf6", "Bg5", "Be7", "e3", "O-O",
+            "Nf3", "Nbd7", "Rc1", "c6", "Bd3", "dxc4", "Bxc4", "Nd5", "Bxe7", "Qxe7",
+            "O-O", "Nxc3",
+        ):
+            b_before.push_san(san)
+        mv = b_before.parse_san("Rxc3")
+        b_after = b_before.copy()
+        b_after.push(mv)
+
+        intents, arrows = tag_move_intents(b_before, mv, b_after, phase=GamePhase.MIDDLEGAME)
+        # 绝不能出现从 c3 指向 d1 的“保护”箭头（车根本保护不到马步格 d1！）
+        assert not any(a.orig == "c3" and a.dest == "d1" for a in arrows)
+        assert not any("保护" in a.reason and "d1" in a.reason for a in arrows)
+        assert any("解除" in i.fact_summary and "d1" in i.fact_summary for i in intents)
+
+    def test_back_rank_weakness_ignored_when_punishment_pv_does_not_exploit_back_rank(self) -> None:
+        # QGD 16...Qd6: Black's king is on g8 behind f7/g7/h7, but White's punishment is Ng5 (unrelated to back rank!)
+        b_before = chess.Board()
+        for san in (
+            "d4", "d5", "c4", "e6", "Nc3", "Nf6", "Bg5", "Be7", "e3", "O-O",
+            "Nf3", "Nbd7", "Rc1", "c6", "Bd3", "dxc4", "Bxc4", "Nd5", "Bxe7", "Qxe7",
+            "O-O", "Nxc3", "Rxc3", "e5", "Qc2", "exd4", "exd4", "Nb6", "Bb3", "Be6", "Re1",
+        ):
+            b_before.push_san(san)
+        mv = b_before.parse_san("Qd6")
+        b_after = b_before.copy()
+        b_after.push(mv)
+
+        ev_b = PositionEval(fen=b_before.fen(), lines=[EngineLine(1, 30, None, 52.8, ["e6b3"])])
+        ev_a = PositionEval(fen=b_after.fen(), lines=[EngineLine(1, 210, None, 68.4, ["f3g5", "g7g6", "g5e6"])])
+        fact = analyze_transition(ply=32, board_before=b_before, move=mv, eval_before=ev_b, eval_after=ev_a)
+        assert not any(t.motif == TacticalMotifType.BACK_RANK_WEAKNESS for t in fact.tactics)
+
+    def test_hanging_piece_aligns_with_engine_pv_attacker(self) -> None:
+        # Fried Liver 13...Rf4: both White d4 pawn and e4 Queen attack e5 pawn, Stockfish chooses Qxe5+
+        b_before = chess.Board()
+        for san in (
+            "e4", "e5", "Nf3", "Nc6", "Bc4", "Nf6", "Ng5", "d5", "exd5", "Nxd5",
+            "Nxf7", "Kxf7", "Qf3+", "Ke6", "Nc3", "Nce7", "d4", "c6", "Bg5", "h6",
+            "Bxe7", "Bxe7", "O-O-O", "Rf8", "Qe4",
+        ):
+            b_before.push_san(san)
+        mv = b_before.parse_san("Rf4")
+        b_after = b_before.copy()
+        b_after.push(mv)
+
+        facts, _ = detect_move_tactics(
+            b_before,
+            mv,
+            b_after,
+            post_pv_uci=["e4e5", "e6d7"],
+            is_error_move=True,
+        )
+        hang = [f for f in facts if f.motif == TacticalMotifType.HANGING_PIECE and "e5" in f.target_squares]
+        assert hang, "e5 hanging pawn should be detected"
+        # 必须对齐引擎首步 Qxe5+（攻击子来自 e4 白后，而不是 d4 白兵）
+        assert hang[0].actor_square == "e4"
+
+    def test_gemini_provider_routing_and_kwargs(self) -> None:
+        spec = resolve_model_spec("gemini-flash-latest")
+        assert spec.provider == "gemini"
+        kw = build_chat_kwargs(spec, [{"role": "user", "content": "hi"}], reasoning_effort="low")
+        assert kw["model"] == "gemini-flash-latest"
+        assert "extra_body" not in kw
+        assert kw["reasoning_effort"] == "low"
+
+        ds_spec = resolve_model_spec("deepseek-flash")
+        ds_kw = build_chat_kwargs(ds_spec, [{"role": "user", "content": "hi"}], reasoning_effort="low")
+        assert ds_kw["extra_body"] == {"thinking": {"type": "enabled"}}
+
+        models = list_available_models()
+        assert any(m["provider"] == "gemini" for m in models)
+        assert any(m["provider"] == "deepseek" for m in models)
+
     def test_plain_language_templates_avoid_obscure_jargon(self) -> None:
         # 检查核心符号短句不包含生涩自造词
         b_before = chess.Board("r1bqk2r/pppp1ppp/2n2n2/4p3/4P3/2N2N2/PPPP1PPP/R1BQKB1R w KQkq - 4 4")
@@ -197,7 +276,7 @@ class TestAskCoachQAService:
         await pool.start()
         try:
             svc = PositionQAService(pool=pool)
-            svc._client = None
+            svc._disable_llm = True
             resp = await svc.ask(
                 PositionAskRequest(
                     base_fen=b_after.fen(),
@@ -224,7 +303,7 @@ class TestAskCoachQAService:
         await pool.start()
         try:
             svc = PositionQAService(pool=pool)
-            svc._client = None  # 隔离测试确定性引擎与护栏路径
+            svc._disable_llm = True  # 隔离测试确定性引擎与护栏路径
             resp = await svc.ask(
                 PositionAskRequest(
                     base_fen=b_before.fen(),

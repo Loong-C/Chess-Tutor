@@ -57,6 +57,7 @@ export interface ReviewStoreState {
   gameId: string | null;
   pgnSource: string;
   persona: string;
+  model: string;
   cached: boolean;
   status: 'idle' | 'queued' | 'analyzing' | 'completed' | 'error';
   errorMessage: string | null;
@@ -86,7 +87,12 @@ export interface ReviewStoreState {
   qaMessagesByScope: Record<string, QaMessage[]>;
 
   // Actions
-  loadGame: (res: GameImportResponse, pgnSource: string, persona: string) => void;
+  loadGame: (
+    res: GameImportResponse,
+    pgnSource: string,
+    persona: string,
+    model: string
+  ) => void;
   applySyncState: (payload: {
     status: 'queued' | 'analyzing' | 'completed' | 'error';
     analyzed_plies: number;
@@ -241,6 +247,7 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
   gameId: null,
   pgnSource: '',
   persona: 'gentle_mentor',
+  model: 'deepseek-flash',
   cached: false,
   status: 'idle',
   errorMessage: null,
@@ -262,13 +269,14 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
   qaPreview: EMPTY_QA_PREVIEW,
   qaMessagesByScope: {},
 
-  loadGame: (res, pgnSource, persona) => {
+  loadGame: (res, pgnSource, persona, model) => {
     const factsByPly = normalizeFactMap(res.facts);
     const commentaryByPly = normalizeCommMap(res.commentaries);
     set({
       gameId: res.game_id,
       pgnSource,
       persona,
+      model: res.model || model,
       cached: res.cached,
       status: res.status,
       errorMessage: null,

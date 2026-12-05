@@ -1,6 +1,7 @@
 import type {
   CoachPersona,
   GameImportResponse,
+  ModelOption,
   MoveCommentary,
   MoveFact,
   PositionAskRequest,
@@ -22,9 +23,15 @@ export async function fetchPersonas(): Promise<CoachPersona[]> {
   return res.json();
 }
 
+export async function fetchModels(): Promise<ModelOption[]> {
+  const res = await fetch(`${API_BASE}/models`);
+  if (!res.ok) return [];
+  return res.json();
+}
+
 export async function importGame(
   pgn: string,
-  options?: { forceReanalyze?: boolean; persona?: string }
+  options?: { forceReanalyze?: boolean; persona?: string; model?: string }
 ): Promise<GameImportResponse> {
   const res = await fetch(`${API_BASE}/games`, {
     method: 'POST',
@@ -33,6 +40,7 @@ export async function importGame(
       pgn,
       force_reanalyze: options?.forceReanalyze ?? false,
       persona: options?.persona ?? 'gentle_mentor',
+      model: options?.model ?? 'deepseek-flash',
     }),
   });
   if (!res.ok) {
