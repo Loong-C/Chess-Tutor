@@ -25,6 +25,7 @@ from app.symbolic.board_diff import (
     see_move,
     sq_name,
 )
+from app.symbolic.tactics_detector import detect_move_tactics
 
 CORE_CENTER = chess.SquareSet([chess.D4, chess.E4, chess.D5, chess.E5])
 EXTENDED_CENTER = chess.SquareSet(
@@ -341,7 +342,8 @@ def _detect_prophylaxis(
     if piece is None or piece.piece_type != chess.PAWN:
         return intents, arrows
 
-    # 1. 预防性封锁对手马/象的前哨或牵制跳点
+    # 1. 预防性封锁对手马/象的“真实威胁跳点”（必须构成将军/牵制/击双/打子或受兵支撑的前哨，
+    #    避免把 4. c3 误判为“防毫无威胁的 Bc5->b4”）
     new_pawn_attacks = board_after.attacks(to_sq)
     probe_before_opp = board_before.copy(stack=False)
     probe_before_opp.turn = opp
@@ -356,7 +358,7 @@ def _detect_prophylaxis(
         if color == chess.BLACK and r not in (5, 4, 3):
             continue
 
-        # 寻找走子前可安全跳入 ctrl_sq 的敌方马或象
+        # 寻找走子前可安全跳入 ctrl_sq 且确实会造成实质麻烦的敌方马或象
         for enemy_sq in probe_before_opp.attackers(opp, ctrl_sq):
             enemy_piece = probe_before_opp.piece_at(enemy_sq)
             if enemy_piece is None or enemy_piece.piece_type not in (chess.KNIGHT, chess.BISHOP):
@@ -366,37 +368,78 @@ def _detect_prophylaxis(
                 continue
             see_b = see_move(probe_before_opp, jump_move)
             see_a = see_move(probe_after_opp, jump_move)
-            if see_b >= -50 and see_a <= -180:
-                intents.append(
-                    IntentFact(
-                        intent=MoveIntentType.PROPHYLAXIS_RESTRICT,
-                        salience=0.81,
-                        key_squares=[sq_name(to_sq), sq_name(ctrl_sq), sq_name(enemy_sq)],
-                        fact_summary=(
-                            f"挺兵 {sq_name(to_sq)} 精准控制 {sq_name(ctrl_sq)} 格，"
-                            f"提前封锁了对手 {piece_label(enemy_piece, enemy_sq)} 跳入 {sq_name(ctrl_sq)} 骚扰或牵制的路线"
-                        ),
-                    )
+            if not (see_b >= -50 and see_a <= -180):
+                continue
+
+            # 模拟敌子走入 ctrl_sq，验证它是否真的造成实质威胁（将军/牵制/击双/打子/受兵支撑前哨）
+            b_after_jump = probe_before_opp.copy(stack=False)
+            b_after_jump.push(jump_move)
+            jump_tactics, _ = detect_move_tactics(
+                probe_before_opp,
+                jump_move,
+                b_after_jump,
+                side_label="opponent",
+                triggered_in="punishment_pv",
+            )
+            gives_check = b_after_jump.is_check()
+            supported_by_opp_pawn = bool(
+                b_after_jump.attackers(opp, ctrl_sq) & b_after_jump.pieces(chess.PAWN, opp)
+            )
+            attacks_valuable = False
+            for atk_sq in b_after_jump.attacks(ctrl_sq):
+                ap = b_after_jump.piece_at(atk_sq)
+                if ap is None or ap.color != color or ap.piece_type == chess.PAWN:
+                    continue
+                if PIECE_VALUES[ap.piece_type] > PIECE_VALUES[enemy_piece.piece_type]:
+                    attacks_valuable = True
+                    break
+                if not b_after_jump.attackers(color, atk_sq):
+                    attacks_valuable = True
+                    break
+
+            if not (jump_tactics or gives_check or supported_by_opp_pawn or attacks_valuable):
+                continue
+
+            threat_reason = (
+                "牵制或战术打击"
+                if jump_tactics
+                else (
+                    "将军骚扰"
+                    if gives_check
+                    else ("进驻前哨格" if supported_by_opp_pawn else "骚扰己方关键棋子")
                 )
-                arrows.append(
-                    CandidateArrow(
-                        id="I_RESTRICT",
-                        orig=sq_name(to_sq),
-                        dest=sq_name(ctrl_sq),
-                        brush=ArrowBrush.INTENT_BLUE,
-                        reason=f"控制并封锁 {sq_name(ctrl_sq)} 跳点",
-                    )
+            )
+            restrict_salience = 0.82 if (jump_tactics or gives_check) else 0.70
+            intents.append(
+                IntentFact(
+                    intent=MoveIntentType.PROPHYLAXIS_RESTRICT,
+                    salience=restrict_salience,
+                    key_squares=[sq_name(to_sq), sq_name(ctrl_sq), sq_name(enemy_sq)],
+                    fact_summary=(
+                        f"挺兵 {sq_name(to_sq)} 控制 {sq_name(ctrl_sq)} 格，"
+                        f"提前防住对手的{piece_label(enemy_piece, enemy_sq)}跳到 {sq_name(ctrl_sq)} 发起{threat_reason}"
+                    ),
                 )
-                arrows.append(
-                    CandidateArrow(
-                        id="I_BLK_JUMP",
-                        orig=sq_name(enemy_sq),
-                        dest=sq_name(ctrl_sq),
-                        brush=ArrowBrush.WARN_AMBER,
-                        reason=f"被提前封锁的敌子跳点路线",
-                    )
+            )
+            arrows.append(
+                CandidateArrow(
+                    id="I_RESTRICT",
+                    orig=sq_name(to_sq),
+                    dest=sq_name(ctrl_sq),
+                    brush=ArrowBrush.INTENT_BLUE,
+                    reason=f"控制并封锁 {sq_name(ctrl_sq)} 跳点",
                 )
-                break
+            )
+            arrows.append(
+                CandidateArrow(
+                    id="I_BLK_JUMP",
+                    orig=sq_name(enemy_sq),
+                    dest=sq_name(ctrl_sq),
+                    brush=ArrowBrush.WARN_AMBER,
+                    reason="被提前防住的对手进攻路线",
+                )
+            )
+            break
         if intents:
             break
 
@@ -638,7 +681,57 @@ def _detect_development_and_center(
             )
         return intents, arrows
 
-    # 2. 核心中心格控制权提升或直接占据中心
+    # 2. 步兵支撑中心格，为下一步中心兵推进（如 4. c3 准备 d2-d4，或 c6 准备 d7-d5）蓄力
+    if piece.piece_type == chess.PAWN and to_sq not in CORE_CENTER:
+        supported_centers = board_after.attacks(to_sq) & CORE_CENTER
+        for c_sq in supported_centers:
+            cf = chess.square_file(c_sq)
+            home_pawn_rank = 1 if color == chess.WHITE else 6
+            step1_rank = 2 if color == chess.WHITE else 5
+            home_sq = chess.square(cf, home_pawn_rank)
+            step1_sq = chess.square(cf, step1_rank)
+            has_ready_center_pawn = (
+                (board_after.piece_at(home_sq) == chess.Piece(chess.PAWN, color) and board_after.piece_at(c_sq) is None)
+                or (board_after.piece_at(step1_sq) == chess.Piece(chess.PAWN, color) and board_after.piece_at(c_sq) is None)
+            )
+            if has_ready_center_pawn:
+                source_p_sq = (
+                    home_sq
+                    if board_after.piece_at(home_sq) == chess.Piece(chess.PAWN, color)
+                    else step1_sq
+                )
+                intents.append(
+                    IntentFact(
+                        intent=MoveIntentType.CENTER_CONTROL,
+                        salience=0.83,
+                        key_squares=[sq_name(to_sq), sq_name(c_sq), sq_name(source_p_sq)],
+                        fact_summary=(
+                            f"挺兵 {sq_name(to_sq)} 提前支撑核心中心 {sq_name(c_sq)} 格，"
+                            f"为下一步推进 {sq_name(source_p_sq)}-{sq_name(c_sq)} 抢占中心打好基础"
+                        ),
+                    )
+                )
+                arrows.append(
+                    CandidateArrow(
+                        id="I_PREP_CTR",
+                        orig=sq_name(to_sq),
+                        dest=sq_name(c_sq),
+                        brush=ArrowBrush.INTENT_BLUE,
+                        reason=f"{sq_name(to_sq)} 兵支撑中心格 {sq_name(c_sq)}",
+                    )
+                )
+                arrows.append(
+                    CandidateArrow(
+                        id="I_PLAN_PUSH",
+                        orig=sq_name(source_p_sq),
+                        dest=sq_name(c_sq),
+                        brush=ArrowBrush.INTENT_BLUE,
+                        reason=f"为下一步冲兵 {sq_name(c_sq)} 铺路",
+                    )
+                )
+                return intents, arrows
+
+    # 3. 核心中心格控制权提升或直接占据中心
     if to_sq in CORE_CENTER:
         intents.append(
             IntentFact(

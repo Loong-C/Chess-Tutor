@@ -14,12 +14,20 @@ from app.director.prompts import compact_fact_for_llm
 from app.director.qa_service import (
     PositionQAService,
     extract_candidate_move_from_question,
+    extract_counterfactual_opponent_move,
 )
 from app.engine.stockfish_pool import StockfishPool
 from app.engine.win_model import EngineLine, PositionEval, cp_to_win_pct_white
-from app.schemas.move_fact import ArrowBrush, MoveCategory, TacticalMotifType
+from app.schemas.move_fact import (
+    ArrowBrush,
+    GamePhase,
+    MoveCategory,
+    MoveIntentType,
+    TacticalMotifType,
+)
 from app.schemas.qa import PositionAskRequest
 from app.symbolic.extractor import analyze_transition
+from app.symbolic.intent_tagger import tag_move_intents
 from app.symbolic.tactics_detector import detect_move_tactics
 
 
@@ -103,6 +111,22 @@ class TestVisualSyncAndPolarity:
         assert not any("g5" in str(item.get("targets", [])) for item in fails), "d8->g5 must NEVER enter why_this_move_fails"
         assert len(fails) >= 1, "Multi-ply punishment scanning must populate why_this_move_fails (Qf3+ fork / king exposure)"
 
+    def test_italian_4_c3_prepares_d4_instead_of_fake_bb4_prophylaxis(self) -> None:
+        # 1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. c3 -> 核心意图是支撑 d4 中心兵推进，而非“防无威胁的 Bb4”
+        b_before = chess.Board()
+        for san in ("e4", "e5", "Nf3", "Nc6", "Bc4", "Bc5"):
+            b_before.push_san(san)
+        mv = b_before.parse_san("c3")
+        b_after = b_before.copy()
+        b_after.push(mv)
+
+        intents, arrows = tag_move_intents(b_before, mv, b_after, phase=GamePhase.OPENING)
+        all_summaries = " ".join(i.fact_summary for i in intents)
+        assert "b4" not in all_summaries, f"4. c3 should NOT claim to restrict pointless Bb4! Got: {all_summaries}"
+        assert intents[0].intent == MoveIntentType.CENTER_CONTROL
+        assert "d4" in intents[0].fact_summary
+        assert any(a.orig == "c3" and a.dest == "d4" for a in arrows)
+
     def test_plain_language_templates_avoid_obscure_jargon(self) -> None:
         # 检查核心符号短句不包含生涩自造词
         b_before = chess.Board("r1bqk2r/pppp1ppp/2n2n2/4p3/4P3/2N2N2/PPPP1PPP/R1BQKB1R w KQkq - 4 4")
@@ -134,6 +158,61 @@ class TestAskCoachQAService:
         )
         assert matched_board2 is b_after
         assert mv2 is not None and b_after.san(mv2) == "Qb3"
+
+    def test_counterfactual_without_c3_extracts_bb4_on_pre_c3_board(self) -> None:
+        b_before = chess.Board()
+        for san in ("e4", "e5", "Nf3", "Nc6", "Bc4", "Bc5"):
+            b_before.push_san(san)
+        b_after = b_before.copy()
+        b_after.push_san("c3")
+
+        # 1) 否定 c3 并问对手 Bb4 -> 必须进入反事实空着盘面（盘面上没有 c3 兵！）
+        cf_board, cf_mv = extract_counterfactual_opponent_move(
+            "如果这一步白方没有c3，黑象Bb4会造成什么威胁吗？",
+            b_before,
+            "c3",
+        )
+        assert cf_board is not None and cf_mv is not None
+        assert cf_board.piece_at(chess.C3) is None, "c3 pawn must NOT exist on counterfactual board!"
+        assert cf_board.piece_at(chess.C2) == chess.Piece(chess.PAWN, chess.WHITE)
+        assert cf_board.san(cf_mv) == "Bb4"
+
+        # 2) 否定 c3 但给出己方替代着法 Nc3 -> 属于回溯替代步，不进入反事实空着分支
+        cf_board2, cf_mv2 = extract_counterfactual_opponent_move(
+            "如果这一步白方不走c3，改走Nc3会怎样？",
+            b_before,
+            "c3",
+        )
+        assert cf_board2 is None and cf_mv2 is None
+
+    @pytest.mark.asyncio
+    async def test_qa_counterfactual_without_c3_does_not_claim_cxb4(self) -> None:
+        b_before = chess.Board()
+        for san in ("e4", "e5", "Nf3", "Nc6", "Bc4", "Bc5"):
+            b_before.push_san(san)
+        b_after = b_before.copy()
+        b_after.push_san("c3")
+
+        pool = StockfishPool(pool_size=1)
+        await pool.start()
+        try:
+            svc = PositionQAService(pool=pool)
+            svc._client = None
+            resp = await svc.ask(
+                PositionAskRequest(
+                    base_fen=b_after.fen(),
+                    before_move_fen=b_before.fen(),
+                    last_move_san="c3",
+                    question="如果这一步白方没有c3，黑象Bb4会造成什么威胁吗？我看不出来呀？",
+                )
+            )
+            # anchor_fen 必须是无 c3 的假设盘面，绝不把 Bb4 算成送子给 c3 吃
+            assert chess.Board(resp.anchor_fen).piece_at(chess.C3) is None
+            assert resp.verdict is None
+            assert "构不成实质威胁" in resp.answer
+            assert "送子" not in resp.answer
+        finally:
+            await pool.close()
 
     @pytest.mark.asyncio
     async def test_qa_service_sandbox_fallback_is_100pct_legal(self) -> None:

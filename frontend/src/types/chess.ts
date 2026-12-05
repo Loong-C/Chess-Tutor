@@ -182,11 +182,21 @@ export type VerdictType = 'good' | 'playable' | 'inaccuracy' | 'mistake' | 'blun
 export interface PositionAskRequest {
   base_fen: string;
   before_move_fen?: string | null;
+  last_move_san?: string | null;
+  last_commentary_headline?: string | null;
   sandbox_moves_san: string[];
   question: string;
   persona?: string;
   game_context?: string | null;
   history?: ChatHistoryTurn[];
+}
+
+export interface QaMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  response?: PositionAskResponse;
+  error?: boolean;
 }
 
 export interface PositionAskResponse {

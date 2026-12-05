@@ -16,18 +16,10 @@ import { askPositionCoach } from '../../services/reviewApi';
 import { selectBoardView, useReviewStore } from '../../store/useReviewStore';
 import type {
   ChatHistoryTurn,
-  PositionAskResponse,
+  QaMessage,
   VerdictType,
 } from '../../types/chess';
 import { ChessRichText } from './ChessRichText';
-
-interface AskMessage {
-  id: string;
-  role: 'user' | 'assistant';
-  text: string;
-  response?: PositionAskResponse;
-  error?: boolean;
-}
 
 interface AskCoachPanelProps {
   quickAskRequest: { nonce: number; prompt: string } | null;
@@ -46,14 +38,13 @@ export function AskCoachPanel({ quickAskRequest }: AskCoachPanelProps) {
   const boardView = selectBoardView(store);
 
   const scopeKey = `${store.gameId ?? 'none'}:${store.currentPly}`;
-  const [messagesByScope, setMessagesByScope] = useState<Record<string, AskMessage[]>>({});
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const lastHandledNonceRef = useRef<number>(0);
 
-  const messages = messagesByScope[scopeKey] ?? [];
+  const messages = store.qaMessagesByScope[scopeKey] ?? [];
   const isSandbox = store.mode === 'SANDBOX' && store.sandbox.movesSan.length > 0;
   const activeSandboxMoves = isSandbox
     ? store.sandbox.movesSan.slice(0, store.sandbox.cursor)
@@ -85,6 +76,7 @@ export function AskCoachPanel({ quickAskRequest }: AskCoachPanelProps) {
         : null;
 
     const curSnap = latest.plies[latest.currentPly];
+    const curComm = latest.commentaryByPly[latest.currentPly];
     const moveDesc = curSnap?.san
       ? `第 ${curSnap.move_number} 回合 ${curSnap.mover === 'white' ? '白方' : '黑方'} 刚走了 ${curSnap.san}`
       : '开局初始局面';
@@ -92,21 +84,19 @@ export function AskCoachPanel({ quickAskRequest }: AskCoachPanelProps) {
       ? `，开局：${latest.headers.opening_name_zh}`
       : '';
 
-    const userMsg: AskMessage = {
+    const activeScopeKey = `${latest.gameId ?? 'none'}:${latest.currentPly}`;
+    const userMsg: QaMessage = {
       id: `u-${Date.now()}`,
       role: 'user',
       text: question,
     };
 
-    const currentHistory: ChatHistoryTurn[] = (messagesByScope[scopeKey] ?? [])
+    const currentHistory: ChatHistoryTurn[] = (latest.qaMessagesByScope[activeScopeKey] ?? [])
       .filter((m) => !m.error)
       .slice(-4)
       .map((m) => ({ role: m.role, content: m.text }));
 
-    setMessagesByScope((prev) => ({
-      ...prev,
-      [scopeKey]: [...(prev[scopeKey] ?? []), userMsg],
-    }));
+    latest.appendQaMessage(activeScopeKey, userMsg);
     setInput('');
     setIsLoading(true);
 
@@ -114,6 +104,8 @@ export function AskCoachPanel({ quickAskRequest }: AskCoachPanelProps) {
       const resp = await askPositionCoach({
         base_fen: baseFen,
         before_move_fen: beforeMoveFen,
+        last_move_san: !inSandbox ? (curSnap?.san ?? null) : null,
+        last_commentary_headline: !inSandbox ? (curComm?.headline ?? null) : null,
         sandbox_moves_san: sandboxMoves,
         question,
         persona: latest.persona,
@@ -122,32 +114,26 @@ export function AskCoachPanel({ quickAskRequest }: AskCoachPanelProps) {
       });
 
       const assistantId = `a-${Date.now()}`;
-      const assistantMsg: AskMessage = {
+      const assistantMsg: QaMessage = {
         id: assistantId,
         role: 'assistant',
         text: resp.answer,
         response: resp,
       };
-      setMessagesByScope((prev) => ({
-        ...prev,
-        [scopeKey]: [...(prev[scopeKey] ?? []), assistantMsg],
-      }));
+      useReviewStore.getState().appendQaMessage(activeScopeKey, assistantMsg);
 
       // 若回答带有明确的棋盘箭头或支线，自动激活棋盘静态标注预览（定格在起点，由玩家手动点击播放支线）
       if (resp.arrows.length > 0 || resp.variation_moves.length > 0) {
         useReviewStore.getState().openQaPreview(assistantId, resp);
       }
     } catch (err) {
-      const errMsg: AskMessage = {
+      const errMsg: QaMessage = {
         id: `e-${Date.now()}`,
         role: 'assistant',
         text: err instanceof Error ? err.message : '教练请求失败，请检查后端服务是否运行中。',
         error: true,
       };
-      setMessagesByScope((prev) => ({
-        ...prev,
-        [scopeKey]: [...(prev[scopeKey] ?? []), errMsg],
-      }));
+      useReviewStore.getState().appendQaMessage(activeScopeKey, errMsg);
     } finally {
       setIsLoading(false);
     }
@@ -199,10 +185,7 @@ export function AskCoachPanel({ quickAskRequest }: AskCoachPanelProps) {
         {messages.length > 0 && (
           <button
             type="button"
-            onClick={() => {
-              setMessagesByScope((prev) => ({ ...prev, [scopeKey]: [] }));
-              store.closeQaPreview();
-            }}
+            onClick={() => store.clearQaMessages(scopeKey)}
             className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-slate-500 transition hover:bg-slate-800 hover:text-slate-300"
             title="清空当前局面的问答记录"
           >

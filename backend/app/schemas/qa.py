@@ -17,7 +17,15 @@ class PositionAskRequest(BaseModel):
     base_fen: str = Field(..., description="当前基准盘面 FEN（若处于沙盒模式，则为进入沙盒前的起点 FEN）")
     before_move_fen: Optional[str] = Field(
         None,
-        description="可选：当前主线步走之前的盘面 FEN，便于玩家在走完某步后直接文字追问“如果刚才改走 X 会怎样”",
+        description="可选：当前主线步走之前的盘面 FEN，用于回溯“改走 X”或反事实“如果没有走上一步、对手走 Y 会怎样”",
+    )
+    last_move_san: Optional[str] = Field(
+        None,
+        description="可选：当前步刚刚走出的实战着法 SAN（如 'c3'），用于识别反事实假设中被移除的着法",
+    )
+    last_commentary_headline: Optional[str] = Field(
+        None,
+        description="可选：当前步主讲解文案，便于教练理解玩家是在追问或质疑主讲解的哪句话",
     )
     sandbox_moves_san: list[str] = Field(
         default_factory=list,

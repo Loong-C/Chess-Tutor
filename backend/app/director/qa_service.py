@@ -28,9 +28,15 @@ from app.engine.stockfish_pool import StockfishPool, get_stockfish_pool
 from app.schemas.commentary import BoardArrow, SquareHighlight
 from app.schemas.move_fact import ArrowBrush, MoveCategory, MoveFact, VariationBranch
 from app.schemas.qa import PositionAskRequest, PositionAskResponse, VerdictType
-from app.symbolic.board_diff import max_attacker_see_on_square, piece_label, sq_name
+from app.symbolic.board_diff import (
+    PIECE_VALUES,
+    max_attacker_see_on_square,
+    piece_label,
+    sq_name,
+)
 from app.symbolic.extractor import analyze_transition
 from app.symbolic.pv_comparator import compare_critical_branches
+from app.symbolic.tactics_detector import detect_move_tactics
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +47,90 @@ SAN_CANDIDATE_RE = re.compile(
 
 
 RETROSPECTIVE_HINTS = ("刚才", "改走", "不走", "换成", "退回", "上一手", "原本")
+COUNTERFACTUAL_NEGATION_HINTS = (
+    "没有",
+    "没走",
+    "不走",
+    "如果不",
+    "假如不",
+    "假如没",
+    "要是没",
+    "要是不",
+    "去掉",
+    "省掉",
+    "跳过",
+)
+
+
+def _infer_last_move_san(
+    before_board: Optional[chess.Board],
+    base_board: chess.Board,
+    explicit_last_san: Optional[str],
+) -> Optional[str]:
+    if explicit_last_san:
+        return _clean_san_token(explicit_last_san)
+    if before_board is None:
+        return None
+    target_board_part = base_board.fen().split(" ")[0]
+    for mv in before_board.legal_moves:
+        b = before_board.copy(stack=False)
+        b.push(mv)
+        if b.fen().split(" ")[0] == target_board_part:
+            return before_board.san(mv)
+    return None
+
+
+def extract_counterfactual_opponent_move(
+    question: str,
+    before_board: Optional[chess.Board],
+    last_move_san: Optional[str],
+) -> tuple[Optional[chess.Board], Optional[chess.Move]]:
+    """
+    识别反事实提问（例如停在 4. c3 后问：“如果这一步白方没有 c3，黑象 Bb4 会造成什么威胁吗？”）：
+    - 检测到否定/反事实关键词（没有/不走/没走/假如没等）；
+    - 从 before_board（未走 last_move_san 之前的盘面）推出空着（null move），轮到对手行动；
+    - 跳过被否定的 last_move_san，验证问题中提到的对手着法（如 Bb4）在“没有 last_move_san 的盘面”上合法，
+      返回 (null_board, opponent_move)。
+    """
+    if before_board is None or before_board.is_check():
+        return None, None
+    if not any(h in question for h in COUNTERFACTUAL_NEGATION_HINTS):
+        return None, None
+
+    raw_tokens = SAN_CANDIDATE_RE.findall(question)
+    if not raw_tokens:
+        return None, None
+
+    omitted_norm = _clean_san_token(last_move_san).rstrip("+#") if last_move_san else ""
+
+    # 若玩家在否定 last_move_san 的同时提出了己方替代着法（如“如果不走 c3 改走 Nc3”），
+    # 属于常规回溯替代走法，不进入空着反事实分支
+    for tok in raw_tokens:
+        cleaned = _clean_san_token(tok).rstrip("+#")
+        if not cleaned or cleaned == omitted_norm:
+            continue
+        try:
+            mv = before_board.parse_san(cleaned)
+            if mv in before_board.legal_moves and before_board.san(mv).rstrip("+#") == cleaned:
+                return None, None
+        except (ValueError, chess.InvalidMoveError, chess.IllegalMoveError, chess.AmbiguousMoveError):
+            pass
+
+    null_board = before_board.copy(stack=False)
+    null_board.push(chess.Move.null())
+
+    for tok in raw_tokens:
+        cleaned = _clean_san_token(tok)
+        if not cleaned or cleaned.rstrip("+#") == omitted_norm:
+            continue
+        try:
+            mv = null_board.parse_san(cleaned)
+            if mv in null_board.legal_moves:
+                return null_board, mv
+        except (ValueError, chess.InvalidMoveError, chess.IllegalMoveError, chess.AmbiguousMoveError):
+            continue
+
+    return None, None
 
 
 def extract_candidate_move_from_question(
@@ -117,8 +207,9 @@ def _build_qa_system_prompt(persona: CoachPersona) -> str:
 ## 绝对铁律（零幻觉与防因果倒置）
 1. **严格基于输入引擎事实**：你提到的所有评估结论、棋子坐标、威胁与续着，必须 100% 源自输入 JSON 中的事实与 `referenced_squares`，严禁自行算棋脑补变化！
 2. **绝不因果倒置**：如果输入区分了 `what_mover_hoped_for`（表面想法）和 `why_this_move_fails`（真正吃亏的原因），只能用前者说明“这步看着顺手的地方”，用后者说明“为什么不行”。
-3. **视觉箭头克制精准**：挑选 1~3 条最贴合回答重点的箭头（优先直接选用 `candidate_arrows` 中的 `orig`, `dest`, `brush`）与 0~2 个 `highlights`。
-4. **支线走法原样引用**：若希望玩家能在棋盘上一步步看到你讲解的反击或正解，在 `variation_branch_id` 中选择输入 `variations` 里存在的 `branch_id`（如 `"punishment_line"` 或 `"best_line"`），并原样复制其 `moves_san`（可取前 3~5 步）填入 `variation_moves`！
+3. **严格遵守反事实盘面设定**：当输入 `mode="counterfactual_without_last_move"` 时，引擎已经按玩家假设**移除了上一步着法**（如没有 `c3`），并在那个假设盘面上实算了对手走法（如 `Bb4`）是否真的有威胁。请严格基于这个假设盘面坦诚作答（如果确实没有实质威胁就直接承认并说明理由），**绝对禁止说“因为有上一步所以会送子”这类答非所问的矛盾话！**
+4. **视觉箭头克制精准**：挑选 1~3 条最贴合回答重点的箭头（优先直接选用 `candidate_arrows` 中的 `orig`, `dest`, `brush`）与 0~2 个 `highlights`。
+5. **支线走法原样引用**：若希望玩家能在棋盘上一步步看到你讲解的反击或正解，在 `variation_branch_id` 中选择输入 `variations` 里存在的 `branch_id`（如 `"punishment_line"` 或 `"best_line"`），并原样复制其 `moves_san`（可取前 3~5 步）填入 `variation_moves`！
 
 ## 输出格式（严格返回单个合法 JSON 对象）
 {{
@@ -195,14 +286,17 @@ def _build_deterministic_qa_fallback(
             degraded_fallback=True,
         )
 
-    # 纯局面问答兜底
+    # 纯局面问答 / 反事实问答兜底
     best_var = variations[0] if variations else None
-    threat_note = f"需要留意当前威胁：{current_threats[0]}。" if current_threats else ""
-    answer = (
-        f"当前局面下，引擎最推荐的走法是 {best_move_san or '稳健出子'}。"
-        f"{threat_note}"
-        + (f"可以参考变化 {' '.join(best_var.moves_san[:4])}。" if best_var else "")
-    )
+    if current_threats and current_threats[0].startswith("在没有"):
+        answer = current_threats[0]
+    else:
+        threat_note = f"需要留意当前威胁：{current_threats[0]}。" if current_threats else ""
+        answer = (
+            f"当前局面下，引擎最推荐的走法是 {best_move_san or '稳健出子'}。"
+            f"{threat_note}"
+            + (f"可以参考变化 {' '.join(best_var.moves_san[:4])}。" if best_var else "")
+        )
     return PositionAskResponse(
         answer=answer,
         analyzed_move_san=None,
@@ -399,10 +493,13 @@ class PositionQAService:
             except ValueError:
                 before_board = None
 
-        # === 第 1 步：解析玩家棋盘试下步，或从问题文本自动提取候选着法 ===
+        # === 第 1 步：解析玩家棋盘试下步，或识别反事实假设，或从问题文本提取候选着法 ===
         target_board: Optional[chess.Board] = None
         candidate_moves: list[chess.Move] = []
         candidate_sans: list[str] = []
+        counterfactual_null_board: Optional[chess.Board] = None
+        counterfactual_opp_move: Optional[chess.Move] = None
+        inferred_last_san = _infer_last_move_san(before_board, base_board, req.last_move_san)
 
         if req.sandbox_moves_san:
             probe = base_board.copy(stack=False)
@@ -418,13 +515,21 @@ class PositionQAService:
             if candidate_moves:
                 target_board = base_board
         else:
-            matched_board, matched_move = extract_candidate_move_from_question(
-                req.question, base_board, before_board
+            # 优先检测反事实提问（如停在 4. c3 后问“如果没有 c3，黑象 Bb4 会有什么威胁？”）
+            cf_board, cf_mv = extract_counterfactual_opponent_move(
+                req.question, before_board, inferred_last_san
             )
-            if matched_board is not None and matched_move is not None:
-                target_board = matched_board
-                candidate_moves = [matched_move]
-                candidate_sans = [matched_board.san(matched_move)]
+            if cf_board is not None and cf_mv is not None:
+                counterfactual_null_board = cf_board
+                counterfactual_opp_move = cf_mv
+            else:
+                matched_board, matched_move = extract_candidate_move_from_question(
+                    req.question, base_board, before_board
+                )
+                if matched_board is not None and matched_move is not None:
+                    target_board = matched_board
+                    candidate_moves = [matched_move]
+                    candidate_sans = [matched_board.san(matched_move)]
 
         # === 第 2 步：运行 StockfishPool + 语义提取器获取 100% 确定性事实 ===
         analyzed_fact: Optional[MoveFact] = None
@@ -435,7 +540,137 @@ class PositionQAService:
         current_threats: list[str] = []
         best_move_san: Optional[str] = None
 
-        if target_board is not None and candidate_moves:
+        if counterfactual_null_board is not None and counterfactual_opp_move is not None:
+            # 反事实模式：在“没有走出上一步”的假设盘面上评估对手走法（如没有 c3 时的 Bb4）
+            hyp_san = counterfactual_null_board.san(counterfactual_opp_move)
+            board_after_hyp = counterfactual_null_board.copy(stack=False)
+            board_after_hyp.push(counterfactual_opp_move)
+
+            evals = await self._pool.analyze_batch(
+                [
+                    (0, counterfactual_null_board.fen(), False),
+                    (1, board_after_hyp.fen(), False),
+                ]
+            )
+            ev_cf_before = evals[0]
+            ev_cf_after = evals[1]
+
+            hyp_tactics, hyp_arrows = detect_move_tactics(
+                counterfactual_null_board,
+                counterfactual_opp_move,
+                board_after_hyp,
+                side_label="mover",
+                triggered_in="played_board",
+            )
+            gives_check = board_after_hyp.is_check()
+            opp_color = not counterfactual_null_board.turn
+            to_sq = counterfactual_opp_move.to_square
+            hyp_piece = board_after_hyp.piece_at(to_sq)
+            attacked_targets: list[str] = []
+            if hyp_piece is not None:
+                for atk_sq in board_after_hyp.attacks(to_sq):
+                    ap = board_after_hyp.piece_at(atk_sq)
+                    if ap is None or ap.color != opp_color:
+                        continue
+                    if ap.piece_type == chess.KING or PIECE_VALUES[ap.piece_type] > PIECE_VALUES[hyp_piece.piece_type] or not board_after_hyp.attackers(opp_color, atk_sq):
+                        attacked_targets.append(piece_label(ap, atk_sq))
+
+            has_real_threat = bool(hyp_tactics or gives_check or attacked_targets)
+            threat_conclusion = (
+                f"在没有 {inferred_last_san or '上一步'} 的盘面上，{hyp_san} 确实制造了直接威胁："
+                + "；".join(
+                    ([f"直接将军"] if gives_check else [])
+                    + [t.fact_summary for t in hyp_tactics]
+                    + ([f"直接瞄准 {', '.join(attacked_targets)}"] if attacked_targets else [])
+                )
+                if has_real_threat
+                else f"在没有 {inferred_last_san or '上一步'} 的盘面上，{hyp_san} 既没有将军，也没有形成牵制或击双，更没有直接威胁到任何高价值或无保护的棋子，基本构不成实质威胁。"
+            )
+
+            # 构建从假设盘面出发的演示支线：[hyp_san] + 引擎回应
+            anchor_fen = counterfactual_null_board.fen()
+            cf_uci_seq = [counterfactual_opp_move.uci()] + (
+                ev_cf_after.best_line.pv_uci[:4] if ev_cf_after.lines else []
+            )
+            b_roll = counterfactual_null_board.copy(stack=False)
+            cf_san_seq: list[str] = []
+            cf_valid_uci: list[str] = []
+            for uci_tok in cf_uci_seq:
+                try:
+                    m_r = chess.Move.from_uci(uci_tok)
+                    if m_r not in b_roll.legal_moves:
+                        break
+                    cf_san_seq.append(b_roll.san(m_r))
+                    cf_valid_uci.append(uci_tok)
+                    allowed_squares.add(uci_tok[:2])
+                    allowed_squares.add(uci_tok[2:4])
+                    b_roll.push(m_r)
+                except ValueError:
+                    break
+
+            if cf_san_seq:
+                variations = [
+                    VariationBranch(
+                        branch_id="continuation_line",
+                        anchor="before_move",
+                        anchor_fen=anchor_fen,
+                        moves_uci=cf_valid_uci,
+                        moves_san=cf_san_seq,
+                        end_fen=b_roll.fen(),
+                        material_diff_mover_cp=0,
+                        summary=f"假设盘面演示 {' '.join(cf_san_seq)}",
+                    )
+                ]
+
+            best_opp_without = ""
+            if ev_cf_before.best_move_uci:
+                try:
+                    bm_opp = chess.Move.from_uci(ev_cf_before.best_move_uci)
+                    if bm_opp in counterfactual_null_board.legal_moves:
+                        best_opp_without = counterfactual_null_board.san(bm_opp)
+                        allowed_squares.add(bm_opp.uci()[:2])
+                        allowed_squares.add(bm_opp.uci()[2:4])
+                except ValueError:
+                    pass
+
+            best_move_san = best_opp_without or None
+            allowed_squares.add(sq_name(counterfactual_opp_move.from_square))
+            allowed_squares.add(sq_name(to_sq))
+            fallback_arrows = [
+                BoardArrow(
+                    orig=sq_name(counterfactual_opp_move.from_square),
+                    dest=sq_name(to_sq),
+                    brush=ArrowBrush.THREAT_RED if has_real_threat else ArrowBrush.INTENT_BLUE,
+                )
+            ] + [
+                BoardArrow(orig=a.orig, dest=a.dest, brush=a.brush)
+                for a in hyp_arrows[:2]
+            ]
+
+            qa_payload = {
+                "mode": "counterfactual_without_last_move",
+                "omitted_last_move_san": inferred_last_san or "",
+                "hypothetical_opponent_move_san": hyp_san,
+                "has_real_threat_without_last_move": has_real_threat,
+                "deterministic_threat_conclusion": threat_conclusion,
+                "hypothetical_tactics": [t.fact_summary for t in hyp_tactics],
+                "eval_without_last_move_win_white": ev_cf_before.win_pct_white,
+                "eval_after_hypothetical_move_win_white": ev_cf_after.win_pct_white,
+                "best_opponent_move_without_last_move": best_opp_without,
+                "variations": [
+                    {"branch_id": v.branch_id, "moves_san": v.moves_san, "summary": v.summary}
+                    for v in variations
+                ],
+                "candidate_arrows": [
+                    {"orig": a.orig, "dest": a.dest, "brush": a.brush.value}
+                    for a in fallback_arrows
+                ],
+                "referenced_squares": sorted(allowed_squares),
+                "last_commentary_headline": req.last_commentary_headline or "",
+                "game_context": req.game_context or "",
+            }
+            current_threats = [threat_conclusion]
+        elif target_board is not None and candidate_moves:
             first_mv = candidate_moves[0]
             board_after_first = target_board.copy(stack=False)
             board_after_first.push(first_mv)

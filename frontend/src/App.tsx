@@ -214,6 +214,8 @@ export default function App() {
   const currentSnap = store.plies[store.currentPly];
   const beforeMoveFen =
     store.currentPly > 0 ? store.plies[store.currentPly - 1]?.fen : undefined;
+  const currentScopeQaCount =
+    (store.qaMessagesByScope[`${store.gameId ?? 'none'}:${store.currentPly}`] ?? []).length;
 
   const topPlayer =
     store.orientation === 'white'
@@ -436,6 +438,11 @@ export default function App() {
                 >
                   <MessageCircleQuestion className="h-3.5 w-3.5" />
                   问教练
+                  {currentScopeQaCount > 0 && (
+                    <span className="rounded-full bg-sky-500/30 px-1.5 py-0.2 font-mono text-[10px] text-sky-200">
+                      {Math.ceil(currentScopeQaCount / 2)}
+                    </span>
+                  )}
                   {store.mode === 'SANDBOX' && store.sandbox.cursor > 0 && (
                     <span className="h-1.5 w-1.5 rounded-full bg-cyan-400" />
                   )}

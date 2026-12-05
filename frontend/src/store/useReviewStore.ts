@@ -14,6 +14,7 @@ import {
   type MoveFact,
   type PlySnapshot,
   type PositionAskResponse,
+  type QaMessage,
   type SquareHighlight,
   type StoryboardBeat,
 } from '../types/chess';
@@ -80,8 +81,9 @@ export interface ReviewStoreState {
   hoverShapes: DrawShape[] | null;
   pinnedTokenKey: string | null;
 
-  // 「问教练」回答支线棋盘试看覆盖层
+  // 「问教练」回答支线棋盘试看覆盖层与持久化对话历史（按 gameId:ply 隔离，切换标签/回合永不丢失）
   qaPreview: QaPreviewState;
+  qaMessagesByScope: Record<string, QaMessage[]>;
 
   // Actions
   loadGame: (res: GameImportResponse, pgnSource: string, persona: string) => void;
@@ -122,6 +124,9 @@ export interface ReviewStoreState {
   toggleQaPreviewAutoPlay: () => void;
   stopQaPreviewAutoPlay: () => void;
   closeQaPreview: () => void;
+
+  appendQaMessage: (scopeKey: string, msg: QaMessage) => void;
+  clearQaMessages: (scopeKey: string) => void;
 }
 
 const EMPTY_STORYBOARD: StoryboardState = {
@@ -255,6 +260,7 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
   hoverShapes: null,
   pinnedTokenKey: null,
   qaPreview: EMPTY_QA_PREVIEW,
+  qaMessagesByScope: {},
 
   loadGame: (res, pgnSource, persona) => {
     const factsByPly = normalizeFactMap(res.facts);
@@ -281,6 +287,7 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
       hoverShapes: null,
       pinnedTokenKey: null,
       qaPreview: EMPTY_QA_PREVIEW,
+      qaMessagesByScope: {},
     });
   },
 
@@ -408,6 +415,7 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
       hoverShapes: null,
       pinnedTokenKey: null,
       qaPreview: EMPTY_QA_PREVIEW,
+      qaMessagesByScope: {},
     });
   },
 
@@ -556,6 +564,7 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
       hoverShapes: null,
       pinnedTokenKey: null,
       qaPreview: EMPTY_QA_PREVIEW,
+      qaMessagesByScope: {},
     });
   },
 
@@ -670,6 +679,23 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
   },
 
   closeQaPreview: () => set({ qaPreview: EMPTY_QA_PREVIEW }),
+
+  appendQaMessage: (scopeKey, msg) =>
+    set((state) => ({
+      qaMessagesByScope: {
+        ...state.qaMessagesByScope,
+        [scopeKey]: [...(state.qaMessagesByScope[scopeKey] ?? []), msg],
+      },
+    })),
+
+  clearQaMessages: (scopeKey) =>
+    set((state) => ({
+      qaMessagesByScope: {
+        ...state.qaMessagesByScope,
+        [scopeKey]: [],
+      },
+      qaPreview: EMPTY_QA_PREVIEW,
+    })),
 }));
 
 // === 纯函数派生视图选择器 ===
