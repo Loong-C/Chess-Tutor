@@ -9,7 +9,7 @@ from sse_starlette.sse import EventSourceResponse
 
 from app.config import get_settings
 from app.director.personas import list_personas
-from app.director.providers import list_available_models
+from app.director.providers import get_provider_pool, list_available_models, resolve_model_spec
 from app.director.qa_service import get_qa_service
 from app.orchestrator.review_pipeline import get_orchestrator
 from app.schemas.game import (
@@ -27,11 +27,12 @@ router = APIRouter(prefix="/api", tags=["review"])
 @router.get("/health")
 async def health_check() -> dict[str, Any]:
     settings = get_settings()
+    default_spec = resolve_model_spec(None)
     return {
         "status": "ok",
         "model": settings.LLM_MODEL,
         "thinking_enabled": settings.LLM_THINKING_ENABLED,
-        "api_key_configured": bool(settings.resolve_api_key()),
+        "api_key_configured": get_provider_pool().is_provider_configured(default_spec.provider),
         "deepseek_configured": bool(settings.resolve_api_key()),
         "gemini_configured": bool(settings.resolve_gemini_api_key()),
         "cache_enabled": settings.ENABLE_LOCAL_CACHE,

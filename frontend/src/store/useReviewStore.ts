@@ -249,7 +249,7 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
   gameId: null,
   pgnSource: '',
   persona: 'gentle_mentor',
-  model: 'deepseek-flash',
+  model: 'gemini-4-hydrogen',
   cached: false,
   status: 'idle',
   errorMessage: null,

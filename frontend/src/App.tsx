@@ -40,15 +40,15 @@ export default function App() {
   const [selectedPersona, setSelectedPersona] = useState('gentle_mentor');
   const [models, setModels] = useState<ModelOption[]>([
     {
-      id: 'deepseek-flash',
-      provider: 'deepseek',
-      label_zh: 'DeepSeek Flash',
+      id: 'gemini-4-hydrogen',
+      provider: 'gemini',
+      label_zh: 'Gemini 4 Hydrogen',
       description: '',
       available: true,
       is_default: true,
     },
   ]);
-  const [selectedModel, setSelectedModel] = useState('deepseek-flash');
+  const [selectedModel, setSelectedModel] = useState('gemini-4-hydrogen');
   const [isImportOpen, setIsImportOpen] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);

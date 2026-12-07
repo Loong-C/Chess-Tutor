@@ -10,13 +10,15 @@ from __future__ import annotations
 import chess
 import pytest
 
-from app.director.prompts import compact_fact_for_llm
+from app.director.personas import get_persona
+from app.director.prompts import build_system_prompt, compact_fact_for_llm
 from app.director.providers import build_chat_kwargs, list_available_models, resolve_model_spec
 from app.director.qa_service import (
     PositionQAService,
     extract_candidate_move_from_question,
     extract_counterfactual_opponent_move,
 )
+from app.director.validator import detect_prose_hallucination
 from app.engine.stockfish_pool import StockfishPool
 from app.engine.win_model import EngineLine, PositionEval, cp_to_win_pct_white
 from app.schemas.move_fact import (
@@ -211,6 +213,61 @@ class TestVisualSyncAndPolarity:
         assert model_ids == ["deepseek-flash", "gemini-4-hydrogen", "gemini-4-neon"]
         assert any(m["provider"] == "gemini" for m in models)
         assert any(m["provider"] == "deepseek" for m in models)
+        assert resolve_model_spec(None).id == "gemini-4-hydrogen"
+        default_models = [m["id"] for m in models if m["is_default"]]
+        assert default_models == ["gemini-4-hydrogen"]
+
+    def test_system_prompt_guards_cross_ply_coordinate_leak(self) -> None:
+        sys_prompt = build_system_prompt(get_persona("gentle_mentor"))
+        assert "跨步串味" in sys_prompt
+        assert "独立校验坐标白名单" in sys_prompt
+
+    def test_prose_negation_regex_allows_direct_negation_and_blocks_mate_traps(self) -> None:
+        allowed = {"b4", "c3", "c5", "e4"}
+        # 1) 直接单字/简洁否定表达不应被误杀
+        for ok_text in (
+            "这步 Bb4 在没有 c3 的盘面上确实没有实质威胁：它不将军、不一步杀、不升变。",
+            "当前局面不将死对手，也无一步杀或必杀威胁。",
+            "这步棋不构成直接一步杀，也不逼和。",
+            "退回防守后可以防住底线杀，不会将死，也不存在绝杀。",
+        ):
+            assert (
+                detect_prose_hallucination(
+                    ok_text,
+                    allowed_squares=allowed,
+                    allows_checkmate=False,
+                    allows_stalemate=False,
+                )
+                is None
+            ), f"Should allow negated prose: {ok_text}"
+
+        # 2) 真正的将死/逼和幻觉及含“不”字的肯定陷阱句仍必须被拦截
+        for bad_mate in (
+            "这步直接一步杀！",
+            "白方不得不被将死！",
+            "如果黑方不防就会被将死。",
+            "黑王毫无生路，必杀无疑。",
+            "走出 Bb4 绝杀对手。",
+        ):
+            assert (
+                detect_prose_hallucination(
+                    bad_mate,
+                    allowed_squares=allowed,
+                    allows_checkmate=False,
+                    allows_stalemate=False,
+                )
+                == "unsupported_checkmate_claim"
+            ), f"Should reject mate hallucination: {bad_mate}"
+
+        assert (
+            detect_prose_hallucination(
+                "这步走完直接逼和。",
+                allowed_squares=allowed,
+                allows_checkmate=False,
+                allows_stalemate=False,
+            )
+            == "unsupported_stalemate_claim"
+        )
 
     def test_plain_language_templates_avoid_obscure_jargon(self) -> None:
         # 检查核心符号短句不包含生涩自造词

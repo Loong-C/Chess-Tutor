@@ -22,13 +22,13 @@ from app.schemas.move_fact import MoveFact
 logger = logging.getLogger(__name__)
 
 # 升级解说提示词或语义提取算法时递增版本号，自动淘汰旧版缓存
-CACHE_SCHEMA_VERSION = "v7"
+CACHE_SCHEMA_VERSION = "v8"
 
 
 class CachedGameRecord(BaseModel):
     pgn_hash: str
     persona: str
-    model: str = "deepseek-flash"
+    model: str = "gemini-4-hydrogen"
     headers: GameHeaders
     plies: list[PlySnapshot]
     facts: dict[int, MoveFact]
@@ -37,7 +37,7 @@ class CachedGameRecord(BaseModel):
 
 class GameRepository(Protocol):
     def get_cached(
-        self, pgn_hash: str, persona: str, model: str = "deepseek-flash"
+        self, pgn_hash: str, persona: str, model: str = "gemini-4-hydrogen"
     ) -> Optional[CachedGameRecord]: ...
     def save_cached(self, record: CachedGameRecord) -> None: ...
 
@@ -55,13 +55,13 @@ class LocalJsonGameRepository:
         if self._enabled:
             self._dir.mkdir(parents=True, exist_ok=True)
 
-    def _file_path(self, pgn_hash: str, persona: str, model: str = "deepseek-flash") -> Path:
+    def _file_path(self, pgn_hash: str, persona: str, model: str = "gemini-4-hydrogen") -> Path:
         safe_persona = "".join(c for c in persona if c.isalnum() or c in ("_", "-")) or "default"
         safe_model = "".join(c for c in model if c.isalnum() or c in ("_", "-", ".")) or "default"
         return self._dir / f"{pgn_hash}_{safe_model}_{safe_persona}_{CACHE_SCHEMA_VERSION}.json"
 
     def get_cached(
-        self, pgn_hash: str, persona: str, model: str = "deepseek-flash"
+        self, pgn_hash: str, persona: str, model: str = "gemini-4-hydrogen"
     ) -> Optional[CachedGameRecord]:
         if not self._enabled:
             return None

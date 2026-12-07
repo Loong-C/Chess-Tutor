@@ -208,7 +208,7 @@ class ReviewOrchestrator:
         *,
         force_reanalyze: bool = False,
         persona: str = "gentle_mentor",
-        model: str = "deepseek-flash",
+        model: str = "gemini-4-hydrogen",
     ) -> GameSession:
         headers, boards, moves, openings, plies = parse_pgn_mainline(pgn_text)
         pgn_hash = compute_game_hash(boards[0].fen(), [m.uci() for m in moves])

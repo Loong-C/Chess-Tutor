@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.routes_extensions import router as extensions_router
 from app.api.routes_games import router as games_router
 from app.config import get_settings
+from app.director.providers import get_provider_pool, resolve_model_spec
 from app.engine.eco_book import get_eco_book
 from app.engine.stockfish_pool import get_stockfish_pool
 
@@ -28,11 +29,13 @@ async def lifespan(app: FastAPI):
 
     pool = get_stockfish_pool()
     await pool.start()
+    default_spec = resolve_model_spec(None)
     logger.info(
-        "Chess-Tutor backend ready | model=%s | thinking=%s | key_loaded=%s",
-        settings.LLM_MODEL,
+        "Chess-Tutor backend ready | model=%s | provider=%s | thinking=%s | key_loaded=%s",
+        default_spec.id,
+        default_spec.provider,
         settings.LLM_THINKING_ENABLED,
-        bool(settings.resolve_api_key()),
+        get_provider_pool().is_provider_configured(default_spec.provider),
     )
     yield
     await pool.close()

@@ -29,7 +29,7 @@ class Settings(BaseSettings):
     # === LLM 配置（支持 DeepSeek 与 Google Gemini 多模型切换）===
     DEEPSEEK_API_KEY: str = ""
     LLM_BASE_URL: str = "https://api.deepseek.com"
-    LLM_MODEL: str = "deepseek-flash"
+    LLM_MODEL: str = "gemini-4-hydrogen"
     GEMINI_API_KEY: str = ""
     GEMINI_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
     LLM_THINKING_ENABLED: bool = True

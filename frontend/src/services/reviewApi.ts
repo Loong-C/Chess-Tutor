@@ -40,7 +40,7 @@ export async function importGame(
       pgn,
       force_reanalyze: options?.forceReanalyze ?? false,
       persona: options?.persona ?? 'gentle_mentor',
-      model: options?.model ?? 'deepseek-flash',
+      model: options?.model ?? 'gemini-4-hydrogen',
     }),
   });
   if (!res.ok) {

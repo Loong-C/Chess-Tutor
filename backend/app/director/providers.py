@@ -30,14 +30,14 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         provider="deepseek",
         api_model="deepseek-flash",
         label_zh="DeepSeek Flash",
-        description="默认高速主力模型，性价比高、开启思考模式",
+        description="超低成本备选高速模型，开启思考模式",
     ),
     "gemini-4-hydrogen": ModelSpec(
         id="gemini-4-hydrogen",
         provider="gemini",
         api_model="gemini-4-hydrogen",
         label_zh="Gemini 4 Hydrogen",
-        description="Gemini 4 高性价比主力档，中文自然度与指令遵循俱佳",
+        description="默认主力模型，中文自然度、指令遵循与性价比俱佳",
     ),
     "gemini-4-neon": ModelSpec(
         id="gemini-4-neon",
@@ -51,7 +51,7 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
 
 def resolve_model_spec(model_id: Optional[str]) -> ModelSpec:
     settings = get_settings()
-    chosen = (model_id or settings.LLM_MODEL or "deepseek-flash").strip()
+    chosen = (model_id or settings.LLM_MODEL or "gemini-4-hydrogen").strip()
     if chosen in MODEL_REGISTRY:
         return MODEL_REGISTRY[chosen]
     # 动态兼容任意未显式列入预设的 gemini-* 或 deepseek-* 模型 ID
