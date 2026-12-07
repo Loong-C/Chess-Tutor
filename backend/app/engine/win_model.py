@@ -34,6 +34,22 @@ class PositionEval:
     repetition_count: Optional[int] = None
     claimable_draw: Optional[str] = None
 
+    @classmethod
+    def from_outcome(
+        cls, board: chess.Board, outcome: chess.Outcome, repetition_count: Optional[int] = None
+    ) -> PositionEval:
+        winner: Literal["white", "black", "draw"] = (
+            "draw" if outcome.winner is None else "white" if outcome.winner else "black"
+        )
+        mate = outcome.termination == chess.Termination.CHECKMATE
+        score = EngineLine(1, None if mate else 0, 0 if mate else None,
+                           cp_to_win_pct_white(None, None, winner), [])
+        return cls(
+            board.fen(), [score], is_terminal=True, terminal_winner=winner,
+            termination=outcome.termination.name.lower(), legal_moves_count=board.legal_moves.count(),
+            repetition_count=repetition_count,
+        )
+
     @property
     def best_line(self) -> EngineLine:
         return self.lines[0]
@@ -137,6 +153,8 @@ def detect_mate_distance_change(
 
     if eval_after.termination == "checkmate" and eval_after.terminal_winner == mover:
         return "delivered_mate"
+    if eval_before.legal_moves_count == 1:
+        return None
     if before_win_mate and after_win_mate and mb is not None and ma is not None:
         # 走前为 M_k，最优走一步后应变为 M_(k-1)；若仍 >= k 则说明拖慢了杀棋步数
         if abs(ma) >= abs(mb):
@@ -171,6 +189,9 @@ def classify_move(
     """
     best_uci = eval_before.best_move_uci
     is_top_choice = bool(best_uci and played_uci == best_uci)
+    if eval_before.legal_moves_count == 1:
+        category = MoveCategory.BOOK if opening is not None and ply <= 24 else MoveCategory.BEST
+        return category, CommentaryTier.CONCISE, 0.0, 0.0
 
     win_before_mover = white_to_mover_win(eval_before.win_pct_white, mover)
     win_after_mover = white_to_mover_win(eval_after.win_pct_white, mover)
@@ -186,7 +207,6 @@ def classify_move(
         mate_after is not None
         and (mate_after * mover_sign < 0)
         and not (mate_before is not None and (mate_before * mover_sign < 0))
-        and win_before_mover >= 35.0
     )
     missed_forced_mate = (
         mate_before is not None
@@ -201,7 +221,8 @@ def classify_move(
     # - 常规情况下，若走出引擎首选 PV1[0]，不因多看深 1 层微小波动而判为亏损；
     # - 但若出现严重地平线冲突（走前浅搜误把送杀步当 PV1，走后发现直接被强制杀棋），
     #   绝不把 mover_win_delta 强行归零，保留真实胜率跌落！
-    if is_top_choice and not walked_into_mate and not missed_forced_mate:
+    resolved_draw = eval_after.is_terminal and eval_after.terminal_winner == "draw"
+    if is_top_choice and not (walked_into_mate or missed_forced_mate or resolved_draw):
         mover_win_delta = 0.0
     else:
         mover_win_delta = round(win_after_mover - win_before_mover, 2)

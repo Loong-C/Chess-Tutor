@@ -131,6 +131,10 @@ def compact_fact_for_llm(fact: MoveFact) -> dict:
         data["repetition_count_after"] = fact.repetition_count_after
     if fact.claimable_draw_after:
         data["claimable_draw_after"] = fact.claimable_draw_after
+    for key in ("mate_white_before", "mate_white_after"):
+        distance = getattr(fact, key)
+        if distance is not None:
+            data[key] = distance
     if fact.mate_distance_change:
         data["mate_distance_change"] = fact.mate_distance_change
     if fact.opening:
@@ -153,6 +157,7 @@ def compact_fact_for_llm(fact: MoveFact) -> dict:
                 "triggered_in": t.triggered_in,
                 "actor": t.actor_square,
                 "targets": t.target_squares,
+                **({"attack_edges": t.attack_edges} if t.attack_edges else {}),
                 "summary": t.fact_summary,
             }
             if t.side == "opponent" or t.triggered_in == "punishment_pv":
@@ -162,9 +167,10 @@ def compact_fact_for_llm(fact: MoveFact) -> dict:
                 hoped_for.append(
                     {
                         "type": "mover_apparent_upside",
+                        **({"attack_edges": t.attack_edges} if t.attack_edges else {}),
                         "motif": t.motif.value,
                         "summary": t.fact_summary,
-                        "squares": [s for s in [t.actor_square, *t.target_squares] if s],
+                        "squares": list(dict.fromkeys(s for s in [t.actor_square, *t.actor_squares, *t.target_squares] if s)),
                     }
                 )
 
@@ -217,6 +223,7 @@ def compact_fact_for_llm(fact: MoveFact) -> dict:
                     "triggered_in": t.triggered_in,
                     "actor": t.actor_square,
                     "targets": t.target_squares,
+                    **({"attack_edges": t.attack_edges} if t.attack_edges else {}),
                     "summary": t.fact_summary,
                 }
                 for t in fact.tactics

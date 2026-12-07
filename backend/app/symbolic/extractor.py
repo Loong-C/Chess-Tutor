@@ -5,6 +5,7 @@ analyze_transition() 既被整局 PGN 复盘流水线调用，
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Literal, Optional
 
 import chess
@@ -30,8 +31,6 @@ from app.symbolic.intent_tagger import tag_move_intents
 from app.symbolic.pv_comparator import (
     TERMINATION_ZH,
     compare_critical_branches,
-    termination_to_str,
-    winner_to_str,
 )
 from app.symbolic.salience_filter import filter_and_package
 from app.symbolic.tactics_detector import (
@@ -80,11 +79,11 @@ def _build_terminal_draw_summary(
 ) -> str:
     if termination == "stalemate":
         if is_error_move:
-            return f"这步 {san} 直接造成逼和（对手无合法着法可走但未被将军），原本的胜势瞬间化为和棋"
+            return f"这步 {san} 直接造成逼和（对手无合法着法可走但未被将军），走前的评估优势随之消失"
         return f"走出 {san} 造成逼和（对手无合法着法但未被将军），对局立即判和"
     if termination == "insufficient_material":
         if is_error_move:
-            return f"这步 {san} 导致盘面剩余子力不足以将死对手，对局立即自动判和，错失胜局"
+            return f"这步 {san} 导致盘面剩余子力不足以将死对手，对局立即自动判和，走前的评估优势随之消失"
         return f"走出 {san} 后双方剩余子力均不足以将死对手，对局自动判和"
     zh = TERMINATION_ZH.get(termination, "自动和棋")
     if is_error_move:
@@ -104,6 +103,8 @@ def analyze_transition(
     """
     无状态单步语义提取：结合走前/走后盘面与引擎 MultiPV，生成结构化 MoveFact。
     """
+    if board_before.is_game_over(claim_draw=False):
+        raise ValueError("对局已经结束，不能继续行棋")
     if not bool(move) or move == chess.Move.null() or not board_before.is_legal(move):
         raise ValueError(f"analyze_transition 收到非法着法：{move.uci() if move else 'null'}")
 
@@ -119,16 +120,12 @@ def analyze_transition(
     board_after.push(move)
 
     outcome_after = board_after.outcome(claim_draw=False)
-    termination_after: Optional[str] = (
-        termination_to_str(outcome_after.termination)
-        if outcome_after is not None
-        else eval_after.termination
-    )
-    winner_after: Optional[Literal["white", "black", "draw"]] = (
-        winner_to_str(outcome_after.winner)
-        if outcome_after is not None
-        else eval_after.terminal_winner
-    )
+    if eval_before.legal_moves_count is None:
+        eval_before = replace(eval_before, legal_moves_count=board_before.legal_moves.count())
+    if outcome_after is not None:
+        eval_after = PositionEval.from_outcome(board_after, outcome_after, eval_after.repetition_count)
+    termination_after = eval_after.termination
+    winner_after = eval_after.terminal_winner
     legal_moves_count_after = (
         eval_after.legal_moves_count
         if eval_after.legal_moves_count is not None
@@ -246,7 +243,7 @@ def analyze_transition(
         )
         tactics = [
             TacticalFact(
-                motif=TacticalMotifType.MATE_THREAT,
+                motif=TacticalMotifType.DRAW,
                 side="opponent" if is_error_move else "mover",
                 triggered_in="played_board",
                 actor_square=sq_name(move.to_square),
@@ -305,6 +302,16 @@ def analyze_transition(
             ),
         )
 
+    if not is_terminal_after and eval_after.mate_white:
+        attacker = chess.WHITE if eval_after.mate_white > 0 else chess.BLACK
+        if attacker != mover_color:
+            king_sq = board_after.king(mover_color)
+            tactics.insert(0, TacticalFact(
+                motif=TacticalMotifType.MATE_THREAT, side="opponent", triggered_in="played_board",
+                target_squares=[chess.square_name(king_sq)] if king_sq is not None else [],
+                fact_summary=f"引擎找到{'白方' if attacker else '黑方'}可在 {abs(eval_after.mate_white)} 步内强制将死对手",
+            ))
+
     # 额外检查走子方底线弱点（非终局且真有有效底线切入将军威胁时才报告）
     if is_error_move and not is_terminal_after:
         back_rank = detect_back_rank_weakness(
@@ -340,7 +347,7 @@ def analyze_transition(
                         mover_tactic_edges.add((a_sq, tsq))
 
         for arr in raw_arrows:
-            if (arr.orig, arr.dest) in mover_tactic_edges:
+            if arr.relation != "hanging_piece" and (arr.orig, arr.dest) in mover_tactic_edges:
                 sanitized_played_arrows.append(
                     arr.model_copy(
                         update={
@@ -353,7 +360,10 @@ def analyze_transition(
                 sanitized_played_arrows.append(arr)
         raw_arrows = sanitized_played_arrows
         if intent_arrows:
-            raw_arrows.append(intent_arrows[0])
+            arr = intent_arrows[0]
+            if arr.brush == ArrowBrush.THREAT_RED:
+                arr = arr.model_copy(update={"brush": ArrowBrush.INTENT_BLUE})
+            raw_arrows.append(arr)
     else:
         if is_positive_critical:
             raw_arrows.insert(

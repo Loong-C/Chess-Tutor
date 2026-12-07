@@ -20,17 +20,6 @@ from app.engine.win_model import EngineLine, PositionEval, cp_to_win_pct_white
 logger = logging.getLogger(__name__)
 
 
-TERMINATION_NAMES: dict[chess.Termination, str] = {
-    chess.Termination.CHECKMATE: "checkmate",
-    chess.Termination.STALEMATE: "stalemate",
-    chess.Termination.INSUFFICIENT_MATERIAL: "insufficient_material",
-    chess.Termination.SEVENTYFIVE_MOVES: "seventyfive_moves",
-    chess.Termination.FIVEFOLD_REPETITION: "fivefold_repetition",
-    chess.Termination.FIFTY_MOVES: "fifty_moves",
-    chess.Termination.THREEFOLD_REPETITION: "threefold_repetition",
-}
-
-
 def validate_chess_board(board: chess.Board, label: str = "FEN") -> None:
     """严格校验盘面符合国际象棋规则（杜绝缺王、底线兵、对方已被将等无效 FEN 进入引擎）。"""
     status = board.status()
@@ -53,9 +42,7 @@ def count_position_repetitions(board: chess.Board) -> int:
 
 
 def _detect_claimable_draw(board: chess.Board, *, has_history: bool) -> Optional[str]:
-    if not has_history:
-        return None
-    if board.can_claim_threefold_repetition():
+    if has_history and board.can_claim_threefold_repetition():
         return "threefold_repetition"
     if board.can_claim_fifty_moves():
         return "fifty_moves"
@@ -67,53 +54,8 @@ def _evaluate_terminal(board: chess.Board, *, has_history: bool = False) -> Opti
     if outcome is None:
         return None
 
-    fen = board.fen()
-    term_str = TERMINATION_NAMES.get(outcome.termination, outcome.termination.name.lower())
-    legal_count = board.legal_moves.count()
-    rep_count = count_position_repetitions(board) if has_history else None
-    claimable = _detect_claimable_draw(board, has_history=has_history)
-
-    if outcome.termination == chess.Termination.CHECKMATE:
-        winner = "white" if outcome.winner is True else "black"
-        win_white = 100.0 if winner == "white" else 0.0
-        return PositionEval(
-            fen=fen,
-            lines=[
-                EngineLine(
-                    multipv=1,
-                    cp_white=None,
-                    mate_white=0,
-                    win_pct_white=win_white,
-                    pv_uci=[],
-                )
-            ],
-            is_terminal=True,
-            terminal_winner=winner,
-            termination=term_str,
-            legal_moves_count=legal_count,
-            repetition_count=rep_count,
-            claimable_draw=claimable,
-        )
-
-    # 逼和、子力不足、五次重复、七十五步规则等均判和，并完整传递终局原因
-    return PositionEval(
-        fen=fen,
-        lines=[
-            EngineLine(
-                multipv=1,
-                cp_white=0,
-                mate_white=None,
-                win_pct_white=50.0,
-                pv_uci=[],
-            )
-        ],
-        is_terminal=True,
-        terminal_winner="draw",
-        termination=term_str,
-        legal_moves_count=legal_count,
-        repetition_count=rep_count,
-        claimable_draw=claimable,
-    )
+    repetitions = count_position_repetitions(board) if has_history else None
+    return PositionEval.from_outcome(board, outcome, repetitions)
 
 
 class StockfishPool:

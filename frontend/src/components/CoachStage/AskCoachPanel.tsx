@@ -45,9 +45,9 @@ export function AskCoachPanel({ quickAskRequest }: AskCoachPanelProps) {
   const lastHandledNonceRef = useRef<number>(0);
 
   const messages = store.qaMessagesByScope[scopeKey] ?? [];
-  const isSandbox = store.mode === 'SANDBOX' && store.sandbox.movesSan.length > 0;
+  const isSandbox = store.mode === 'SANDBOX' && store.sandbox.cursor > 0 && !store.qaPreview.active;
   const activeSandboxMoves = isSandbox
-    ? store.sandbox.movesSan.slice(0, store.sandbox.cursor)
+    ? store.sandbox.movesSan.slice(Math.max(0, store.sandbox.cursor - 6), store.sandbox.cursor)
     : [];
   const sandboxLabel = activeSandboxMoves.join(' ');
 
@@ -65,19 +65,27 @@ export function AskCoachPanel({ quickAskRequest }: AskCoachPanelProps) {
 
     const latest = useReviewStore.getState();
     const latestView = selectBoardView(latest);
-    const inSandbox = latest.mode === 'SANDBOX' && latest.sandbox.cursor > 0;
+    const inSandbox = latest.mode === 'SANDBOX' && latest.sandbox.cursor > 0 && !latest.qaPreview.active;
+    const start = Math.max(0, latest.sandbox.cursor - 6);
     const sandboxMoves = inSandbox
-      ? latest.sandbox.movesSan.slice(0, latest.sandbox.cursor)
+      ? latest.sandbox.movesSan.slice(start, latest.sandbox.cursor)
       : [];
-    const baseFen = inSandbox ? latest.sandbox.fens[0] : latestView.fen;
+    const baseFen = inSandbox ? latest.sandbox.fens[start] : latestView.fen;
+    const lineRoot = inSandbox ? latest.sandbox.fens[0] : baseFen;
+    const rootIndex = latest.plies.findIndex((snap) => snap.fen === lineRoot);
+    const historyMoves = rootIndex < 0 ? [] : latest.plies.slice(1, rootIndex + 1).map((snap) => snap.san!);
+    if (inSandbox) historyMoves.push(...latest.sandbox.movesSan.slice(0, start));
+    const positionHistory = rootIndex >= 0 && historyMoves.length <= 300
+      ? { start_fen: latest.plies[0].fen, moves_san: historyMoves }
+      : undefined;
     const beforeMoveFen =
-      !inSandbox && latest.currentPly > 0
+      !inSandbox && baseFen === latest.plies[latest.currentPly]?.fen && latest.currentPly > 0
         ? latest.plies[latest.currentPly - 1]?.fen ?? null
         : null;
 
     const curSnap = latest.plies[latest.currentPly];
     const curComm = latest.commentaryByPly[latest.currentPly];
-    const moveDesc = curSnap?.san
+    const moveDesc = latestView.fen !== curSnap?.fen ? "当前正在查看试走变化" : curSnap?.san
       ? `第 ${curSnap.move_number} 回合 ${curSnap.mover === 'white' ? '白方' : '黑方'} 刚走了 ${curSnap.san}`
       : '开局初始局面';
     const openingDesc = latest.headers?.opening_name_zh
@@ -103,14 +111,15 @@ export function AskCoachPanel({ quickAskRequest }: AskCoachPanelProps) {
     try {
       const resp = await askPositionCoach({
         base_fen: baseFen,
+        position_history: positionHistory,
         before_move_fen: beforeMoveFen,
-        last_move_san: !inSandbox ? (curSnap?.san ?? null) : null,
-        last_commentary_headline: !inSandbox ? (curComm?.headline ?? null) : null,
+        last_move_san: beforeMoveFen ? (curSnap?.san ?? null) : null,
+        last_commentary_headline: beforeMoveFen ? (curComm?.headline ?? null) : null,
         sandbox_moves_san: sandboxMoves,
         question,
         persona: latest.persona,
         model: latest.model,
-        game_context: `${moveDesc}${openingDesc}`,
+        game_context: `${moveDesc}${openingDesc}${inSandbox && start > 0 ? "，评价最近六个半回合" : ""}`,
         history: currentHistory,
       });
 
@@ -175,7 +184,7 @@ export function AskCoachPanel({ quickAskRequest }: AskCoachPanelProps) {
           <Sparkles className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
           {isSandbox && sandboxLabel ? (
             <span className="truncate font-medium text-cyan-300">
-              正在针对试下着法 <span className="font-mono font-bold">{sandboxLabel}</span> 提问
+              {store.sandbox.cursor > 6 ? "正在评价最近六个半回合" : "正在针对试下着法"} <span className="font-mono font-bold">{sandboxLabel}</span> 提问
             </span>
           ) : (
             <span className="truncate text-slate-400">
@@ -233,6 +242,7 @@ export function AskCoachPanel({ quickAskRequest }: AskCoachPanelProps) {
             }
 
             const resp = msg.response;
+            const multiStep = (resp?.evaluated_sequence_san?.length ?? 0) > 1;
             const verdictMeta = resp?.verdict ? VERDICT_STYLE[resp.verdict] : null;
             const isPreviewingThis =
               store.qaPreview.active && store.qaPreview.messageId === msg.id;
@@ -252,14 +262,14 @@ export function AskCoachPanel({ quickAskRequest }: AskCoachPanelProps) {
                     <div className="mb-2 flex flex-wrap items-center gap-1.5 border-b border-slate-700/60 pb-2 text-[11px]">
                       {resp.analyzed_move_san && (
                         <span className="font-mono font-bold text-slate-100">
-                          试下 {resp.analyzed_move_san}
+                          {multiStep ? `试走 ${resp.evaluated_sequence_san?.join(" ")}` : `试下 ${resp.analyzed_move_san}`}
                         </span>
                       )}
                       {verdictMeta && (
                         <span
                           className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${verdictMeta.cls}`}
                         >
-                          {verdictMeta.label}
+                          {multiStep && resp.verdict_mover && (resp.verdict_mover === "white" ? "白方整段 " : "黑方整段 ")}{verdictMeta.label}
                         </span>
                       )}
                       {resp.win_delta !== null &&
@@ -276,7 +286,7 @@ export function AskCoachPanel({ quickAskRequest }: AskCoachPanelProps) {
                         )}
                       {resp.best_move_san && (
                         <span className="ml-auto font-mono text-[10px] text-emerald-300">
-                          推荐: {resp.best_move_san}
+                          {multiStep ? "末步推荐" : "推荐"} {resp.best_move_san}
                         </span>
                       )}
                     </div>

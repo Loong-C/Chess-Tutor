@@ -134,127 +134,88 @@ def is_piece_capture_pin_legal(
     return target_sq in board.pin(color, att_sq)
 
 
-def _least_valuable_attacker(
-    board: chess.Board, sq: chess.Square, color: chess.Color
-) -> Optional[chess.Square]:
-    """在当前盘面上寻找能合法（尊重绝对牵制与王安全）攻打 sq 的最低价值己方棋子。"""
-    attackers = board.attackers(color, sq)
-    if not attackers:
-        return None
-    for ptype in (
-        chess.PAWN,
-        chess.KNIGHT,
-        chess.BISHOP,
-        chess.ROOK,
-        chess.QUEEN,
-        chess.KING,
-    ):
-        subset = attackers & board.pieces(ptype, color)
-        if not subset:
+def _capture_value(board: chess.Board, move: chess.Move) -> int:
+    victim = move_captured_square(board, move)
+    captured = board.piece_type_at(victim) if victim is not None else None
+    gain = PIECE_VALUES[captured] if captured else 0
+    if move.promotion:
+        gain += PIECE_VALUES[move.promotion] - PIECE_VALUES[chess.PAWN]
+    return gain
+
+
+_SEE_INF = 100000
+
+
+def _capture_sort_key(board: chess.Board, move: chess.Move) -> tuple[int, int]:
+    """最轻攻击子优先、同子高升变优先，配合 Alpha-Beta 极速触发剪枝。"""
+    attacker = board.piece_type_at(move.from_square)
+    attacker_val = PIECE_VALUES[attacker] if attacker else _SEE_INF
+    promo_val = PIECE_VALUES[move.promotion] if move.promotion else 0
+    return attacker_val, -promo_val
+
+
+def _best_recapture(
+    board: chess.Board,
+    target: chess.Square,
+    alpha: int = 0,
+    beta: int = _SEE_INF,
+) -> int:
+    """
+    同一格上的合法交换树（带数学等价的 Alpha-Beta 剪枝与最轻子优先排序）；
+    双方均可随时以 0 分（stand-pat）结束局部兑换。
+    """
+    if alpha < 0:
+        alpha = 0
+    if alpha >= beta:
+        return alpha
+
+    captures = list(board.generate_legal_captures(to_mask=chess.BB_SQUARES[target]))
+    if not captures:
+        return alpha
+    if len(captures) > 1:
+        captures.sort(key=lambda mv: _capture_sort_key(board, mv))
+
+    for capture in captures:
+        gain = _capture_value(board, capture)
+        if gain <= alpha:
             continue
-        for att_sq in subset:
-            if ptype == chess.KING:
-                if _king_can_capture_safely(board, att_sq, sq, color):
-                    return att_sq
-            else:
-                if sq in board.pin(color, att_sq):
-                    return att_sq
-    return None
+        board.push(capture)
+        reply = _best_recapture(board, target, max(0, gain - beta), gain - alpha)
+        board.pop()
+        value = gain - reply
+        if value > alpha:
+            alpha = value
+            if alpha >= beta:
+                return alpha
+    return alpha
 
 
 def see_move(board: chess.Board, move: chess.Move) -> int:
-    """
-    X-Ray、绝对牵制、后续回吃升变与过路兵感知的静态交换评估（SEE）。
-    同时支持吃子着法与非吃子着法（判断落子后是否会被对手白吃、升变回吃或吃过路兵）。
-    返回值单位为厘兵（cp），正值表示走子方净赚，负值表示净亏。
-    """
-    if not bool(move) or move == chess.Move.null():
-        return 0
-    mover_piece = board.piece_at(move.from_square)
-    if mover_piece is None:
+    """以走子方视角估计本步和落点的连续合法回吃，单位为厘兵。"""
+    piece = board.piece_at(move.from_square) if move else None
+    if piece is None or board.piece_type_at(move.to_square) == chess.KING:
         return 0
 
-    b = board.copy(stack=False)
-    sq = move.to_square
-    mover_color = mover_piece.color
-
-    # 检查双步冲兵后是否存在合法的对手吃过路兵反击（吃过路兵的交换发生在 ep_sq 而非 to_sq）
-    is_double_pawn_push = (
-        mover_piece.piece_type == chess.PAWN
-        and abs(chess.square_rank(sq) - chess.square_rank(move.from_square)) == 2
-        and chess.square_file(sq) == chess.square_file(move.from_square)
-    )
-    ep_reply_losses: list[int] = []
-    if is_double_pawn_push:
-        probe_push = board.copy(stack=False)
-        probe_push.turn = mover_color
-        if move in probe_push.legal_moves:
-            probe_push.push(move)
-            for ep_mv in probe_push.legal_moves:
-                if probe_push.is_en_passant(ep_mv):
-                    ep_gain_opp = see_move(probe_push, ep_mv)
-                    if ep_gain_opp > 0:
-                        ep_reply_losses.append(-ep_gain_opp)
-
-    is_ep = b.is_en_passant(move)
-    is_castle = b.is_castling(move)
-    if is_ep:
-        captured_val = PIECE_VALUES[chess.PAWN]
-        ep_captured_sq = chess.square(
-            chess.square_file(sq), chess.square_rank(move.from_square)
-        )
-        b.remove_piece_at(ep_captured_sq)
-    elif is_castle:
-        captured_val = 0
-        rook_mv = castling_rook_move(b, move)
-        if rook_mv is not None:
-            b.remove_piece_at(rook_mv[0])
-            b.set_piece_at(rook_mv[1], chess.Piece(chess.ROOK, mover_color))
-    else:
-        target_piece = b.piece_at(sq)
-        captured_val = PIECE_VALUES[target_piece.piece_type] if target_piece else 0
-
-    placed_type = move.promotion if move.promotion else mover_piece.piece_type
-    if move.promotion:
-        captured_val += PIECE_VALUES[move.promotion] - PIECE_VALUES[chess.PAWN]
-
-    gain: list[int] = [captured_val]
-    b.remove_piece_at(move.from_square)
-    b.set_piece_at(sq, chess.Piece(placed_type, mover_color))
-
-    current_occupant_val = PIECE_VALUES[placed_type]
-    side = not mover_color
-
-    for _ in range(32):
-        att_sq = _least_valuable_attacker(b, sq, side)
-        if att_sq is None:
-            break
-        att_piece = b.piece_at(att_sq)
-        if att_piece is None:
-            break
-
-        # 后续回吃兵到达底线时，自动计入升后净增值（+800cp）并将新占子更新为后
-        if att_piece.piece_type == chess.PAWN and chess.square_rank(sq) in (0, 7):
-            promo_bonus = PIECE_VALUES[chess.QUEEN] - PIECE_VALUES[chess.PAWN]
-            gain.append(current_occupant_val + promo_bonus - gain[-1])
-            current_occupant_val = PIECE_VALUES[chess.QUEEN]
-            placed_piece = chess.Piece(chess.QUEEN, side)
-        else:
-            gain.append(current_occupant_val - gain[-1])
-            current_occupant_val = PIECE_VALUES[att_piece.piece_type]
-            placed_piece = att_piece
-
-        b.remove_piece_at(att_sq)
-        b.set_piece_at(sq, placed_piece)
-        side = not side
-
-    for d in range(len(gain) - 1, 0, -1):
-        gain[d - 1] = -max(-gain[d - 1], gain[d])
-
-    result = gain[0]
-    if ep_reply_losses:
-        result = min(result, min(ep_reply_losses))
-    return result
+    probe = board.copy(stack=False)
+    if probe.turn != piece.color:
+        probe.turn = piece.color
+        probe.ep_square = None
+    # 少数几何探针故意忽略无关将军；首步仍必须遵守棋子的走法。
+    if not probe.is_pseudo_legal(move):
+        return 0
+    gain = _capture_value(probe, move)
+    probe.push(move)
+    if probe.is_seventyfive_moves():
+        return gain
+    reply = _best_recapture(probe, move.to_square)
+    if probe.ep_square is not None:
+        # 双步推进后，对方可以在另一个落点开启合法的过路兵交换。
+        for ep in probe.generate_legal_ep():
+            probe.push(ep)
+            value = PIECE_VALUES[chess.PAWN] - _best_recapture(probe, ep.to_square)
+            probe.pop()
+            reply = max(reply, value)
+    return gain - reply
 
 
 def best_capture_on_square(

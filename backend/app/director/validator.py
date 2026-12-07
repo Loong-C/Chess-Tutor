@@ -63,7 +63,7 @@ def parse_legal_san(board: chess.Board, raw_token: str) -> Optional[chess.Move]:
     - 显式拒绝空着（"--" / "0000" / null move）；
     - 同时要求 bool(mv) 且 board.is_legal(mv)。
     """
-    if not isinstance(raw_token, str):
+    if not isinstance(raw_token, str) or board.is_game_over(claim_draw=False):
         return None
     cleaned = _clean_san_token(raw_token)
     if not cleaned or cleaned.lower() in NULL_SAN_TOKENS:
@@ -93,6 +93,7 @@ def _select_official_branch(
         for var in fact.variations:
             if var.branch_id == wanted_id and var.anchor == anchor and var.moves_san:
                 return var
+        return None
     for var in fact.variations:
         if var.anchor == anchor and var.moves_san:
             return var
@@ -116,6 +117,8 @@ def _validate_variation_moves(
         return []
 
     official = _select_official_branch(fact, purpose, anchor)
+    if official is None:
+        return []
     board = chess.Board(anchor_fen)
     valid_san: list[str] = []
 
@@ -303,6 +306,7 @@ def detect_prose_hallucination(
     allowed_squares: set[str],
     allows_checkmate: bool,
     allows_stalemate: bool,
+    frame: Optional[chess.Board] = None,
 ) -> Optional[str]:
     """
     校验中文解说文案中的显式坐标与终局断言：
@@ -319,6 +323,20 @@ def detect_prose_hallucination(
     for sq in mentioned_squares:
         if sq not in allowed_squares:
             return f"hallucinated_square:{sq}"
+
+    if frame is not None:
+        outcome = frame.outcome(claim_draw=False)
+        for declared in re.finditer(r"([白黑])方(?:已经|立即|最终)?(?:获胜|胜出)", text):
+            winner = declared.group(1) == "白"
+            if outcome is not None and outcome.winner != winner:
+                return "wrong_terminal_winner"
+        claim = PROSE_MATE_NEGATED_RE.sub("", text)
+        if re.search(r"(?:已经?|现已|当场|本步直接)(?:被|把[黑白]王)?将死|已遭将死", claim) and not frame.is_checkmate():
+            return "wrong_frame_checkmate"
+        if frame.is_checkmate():
+            winner = "白" if frame.turn == chess.BLACK else "黑"
+            if re.search(rf"将死(?:了)?{winner}(?:方的?)?王|{winner}(?:方|王)(?:已经?|已)?被将死", claim):
+                return "wrong_checkmate_winner"
 
     # 2. 显式将死断言检查（排除否定句与“防底线杀”等预防措辞）
     if not allows_checkmate:
@@ -340,9 +358,10 @@ def detect_prose_hallucination(
 
 def _fact_supports_claims(fact: MoveFact) -> tuple[bool, bool]:
     """返回 (allows_checkmate, allows_stalemate)。"""
+    if fact.termination_after:
+        return fact.termination_after == "checkmate", fact.termination_after == "stalemate"
     allows_mate = (
-        fact.termination_after == "checkmate"
-        or fact.mate_white_after is not None
+        fact.mate_white_after is not None
         or fact.mate_white_before is not None
         or "#" in fact.san
         or any(
@@ -355,8 +374,7 @@ def _fact_supports_claims(fact: MoveFact) -> tuple[bool, bool]:
         )
     )
     allows_stalemate = (
-        fact.termination_after == "stalemate"
-        or any(v.end_termination == "stalemate" for v in fact.variations)
+        any(v.end_termination == "stalemate" for v in fact.variations)
     )
     return allows_mate, allows_stalemate
 
@@ -384,6 +402,7 @@ def _sanitize_single_commentary(raw: dict[str, Any], fact: MoveFact) -> MoveComm
         allowed_squares=allowed_squares,
         allows_checkmate=allows_mate,
         allows_stalemate=allows_stalemate,
+        frame=chess.Board(fact.fen_after),
     )
     if headline_err is not None:
         logger.warning("Headline hallucination (%s) at ply=%d; degrading to fallback", headline_err, fact.ply)
@@ -430,6 +449,8 @@ def _sanitize_single_commentary(raw: dict[str, Any], fact: MoveFact) -> MoveComm
                 else "after_move"
             )
 
+            if purpose != "diagnosis" and _select_official_branch(fact, purpose, anchor) is None:
+                continue
             anchor_fen = fact.fen_before if anchor == "before_move" else fact.fen_after
             raw_var_moves = rb.get("variation_moves")
             var_moves = (
@@ -439,8 +460,8 @@ def _sanitize_single_commentary(raw: dict[str, Any], fact: MoveFact) -> MoveComm
             )
 
             beat_allowed = set(allowed_squares)
+            tb = chess.Board(anchor_fen)
             if var_moves:
-                tb = chess.Board(anchor_fen)
                 for san in var_moves:
                     m = parse_legal_san(tb, san)
                     if m is None:
@@ -453,8 +474,9 @@ def _sanitize_single_commentary(raw: dict[str, Any], fact: MoveFact) -> MoveComm
             beat_err = detect_prose_hallucination(
                 f"{title} {text}",
                 allowed_squares=beat_allowed,
-                allows_checkmate=allows_mate,
-                allows_stalemate=allows_stalemate,
+                allows_checkmate=allows_mate or tb.is_checkmate(),
+                allows_stalemate=allows_stalemate or tb.is_stalemate(),
+                frame=tb,
             )
             if beat_err is not None:
                 logger.warning(
@@ -469,16 +491,22 @@ def _sanitize_single_commentary(raw: dict[str, Any], fact: MoveFact) -> MoveComm
             if apply_at not in {"anchor", "variation_end"}:
                 apply_at = "anchor"
 
-            beat_arrows = _sanitize_arrows(
-                rb.get("arrows"),
-                fact,
-                anchor=anchor,
-                max_count=3,
-                fallback_to_candidates=(idx == 0),
-            )
-            beat_highlights = _sanitize_highlights(
-                rb.get("highlights"), beat_allowed, max_count=3
-            )
+            if apply_at == "variation_end" and var_moves:
+                # 末帧只绘制本帧棋库证实的将军关系。
+                king = tb.king(tb.turn)
+                beat_arrows = [
+                    BoardArrow(orig=chess.square_name(checker), dest=chess.square_name(king),
+                               brush=ArrowBrush.THREAT_RED)
+                    for checker in tb.checkers() if king is not None
+                ]
+                last = tb.peek()
+                shape_squares = {chess.square_name(last.to_square), *(a.orig for a in beat_arrows), *(a.dest for a in beat_arrows)}
+            else:
+                beat_arrows = _sanitize_arrows(
+                    rb.get("arrows"), fact, anchor=anchor, max_count=3, fallback_to_candidates=(idx == 0)
+                )
+                shape_squares = beat_allowed
+            beat_highlights = _sanitize_highlights(rb.get("highlights"), shape_squares, max_count=3)
 
             sanitized_beats.append(
                 StoryboardBeat(

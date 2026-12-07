@@ -12,7 +12,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 import chess
 
@@ -31,6 +31,7 @@ from app.director.validator import (
     VALID_BRUSHES,
     VALID_ROLES,
     _clean_san_token,
+    _fact_supports_claims,
     detect_prose_hallucination,
     parse_legal_san,
 )
@@ -47,12 +48,14 @@ from app.schemas.move_fact import (
     TacticalMotifType,
     VariationBranch,
 )
-from app.schemas.qa import PositionAskRequest, PositionAskResponse, VerdictType
+from app.schemas.qa import PositionAskRequest, PositionAskResponse, SandboxStep, VerdictType
 from app.symbolic.board_diff import (
     PIECE_VALUES,
     SIDE_ZH,
     best_capture_on_square,
     is_piece_capture_pin_legal,
+    material_balance_cp,
+    move_captured_square,
     piece_label,
     see_move,
     sq_name,
@@ -61,7 +64,9 @@ from app.symbolic.extractor import analyze_transition
 from app.symbolic.pv_comparator import (
     TERMINATION_ZH,
     compare_critical_branches,
+    rollout_pv,
     termination_to_str,
+    winner_to_str,
 )
 from app.symbolic.tactics_detector import detect_move_tactics
 
@@ -79,7 +84,7 @@ SAN_CANDIDATE_RE = re.compile(
     r"(?<![A-Za-z0-9])(O-O-O|O-O|0-0-0|0-0|[KQRBN][a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?[+#]?|[a-h]x[a-h][1-8](?:=[QRBN])?[+#]?|[a-h][1-8](?:=[QRBN])?[+#]?)(?![A-Za-z0-9])"
 )
 
-RETROSPECTIVE_HINTS = ("刚才", "改走", "不走", "换成", "退回", "上一手", "原本")
+RETROSPECTIVE_HINTS = ("刚才", "改走", "不走", "没走", "没有走", "没有下", "换成", "退回", "上一手", "上一步", "上一着", "刚走", "原本")
 CLAUSE_SPLIT_RE = re.compile(r"[，,。；;！？?!\n]")
 NEGATION_CUE_RE = re.compile(r"(?:不走|没走|没有走|没有下|不要走|别走|放弃|去掉|省掉|跳过|没有)\s*(?:白方|黑方|白|黑)?\s*$")
 PREFERRED_CUE_RE = re.compile(r"(?:改走|换成|改下|而是走|走|下|试试)\s*(?:白方|黑方|白|黑)?\s*$")
@@ -128,6 +133,9 @@ def _scan_mentioned_tokens(question: str) -> list[_MentionedToken]:
             default=0,
         )
         local_before = before_all[last_sep:]
+        color_word = re.search(r"([白黑])(?:方|兵|马|象|车|后|王)?(?:可以|改走|如果走|走|下)?\s*$", local_before)
+        if side_hint is None and color_word:
+            side_hint = color_word.group(1) == "白"
         # 先把“有没有”抹去，避免把“有没有问题”误当成否定前缀
         local_before_norm = local_before.replace("有没有", "").replace("是不是没有", "")
         local_after = question[m.end() : m.end() + 10]
@@ -168,44 +176,44 @@ def _validate_predecessor_board(
     explicit_last_san: Optional[str],
 ) -> tuple[bool, Optional[str]]:
     """验证 before_board 确实可以通过一步合法着法（且与 explicit_last_san 一致）到达 base_board。"""
-    target_board_part = base_board.fen().split(" ")[0]
+    target_fen = base_board.fen()
     if explicit_last_san:
         mv = parse_legal_san(before_board, explicit_last_san)
         if mv is not None:
             b = before_board.copy(stack=False)
             b.push(mv)
-            if b.fen().split(" ")[0] == target_board_part and b.turn == base_board.turn:
+            if b.fen() == target_fen:
                 return True, before_board.san(mv)
         # 若显式 last_move_san 与盘面不符，继续扫描是否有唯一合法步能连通
     for mv in before_board.legal_moves:
         b = before_board.copy(stack=False)
         b.push(mv)
-        if b.fen().split(" ")[0] == target_board_part and b.turn == base_board.turn:
+        if b.fen() == target_fen:
             return True, before_board.san(mv)
     return False, None
 
 
-def extract_counterfactual_opponent_move(
+def _resolve_counterfactual(
     question: str,
     before_board: Optional[chess.Board],
     last_move_san: Optional[str],
-) -> tuple[Optional[chess.Board], Optional[chess.Move]]:
+) -> tuple[Optional[chess.Board], Optional[chess.Move], Optional[str]]:
     """
     识别真正的反事实提问（例如停在 4. c3 后问：“如果这一步白方没有 c3，黑象 Bb4 会造成什么威胁吗？”）：
     - 剔除“有没有/是不是没有”等疑问短语，杜绝“1...c5 有没有问题？”误触发空着；
     - 确认问题存在明确的反事实省略句式，且玩家没有在 before_board 上提出己方替代着法；
     - 从 before_board 显式构造空着（仅当走前未被将），并在该假设盘面上解析合法对手着法。
     """
-    if before_board is None or before_board.is_check():
-        return None, None
+    if before_board is None or before_board.is_game_over():
+        return None, None, None
 
     q_norm = question.replace("有没有", "").replace("是不是没有", "")
     if not COUNTERFACTUAL_CLAUSE_RE.search(q_norm):
-        return None, None
+        return None, None, None
 
     tokens = [t for t in _scan_mentioned_tokens(question) if not t.is_square_ref]
     if not tokens:
-        return None, None
+        return None, None, None
 
     omitted_norm = _clean_san_token(last_move_san).rstrip("+#") if last_move_san else ""
 
@@ -221,7 +229,7 @@ def extract_counterfactual_opponent_move(
             continue
         mv = parse_legal_san(before_board, tok.cleaned)
         if mv is not None and before_board.san(mv).rstrip("+#") == norm:
-            return None, None
+            return None, None, None
 
     # 仅在问题确实涉及省略 last_move_san（或显式提到“上一步/这一步”省略）时构造空着
     mentions_omitted = (
@@ -230,25 +238,42 @@ def extract_counterfactual_opponent_move(
         or any(k in q_norm for k in ("上一步", "这一步", "刚才这步"))
     )
     if not mentions_omitted:
-        return None, None
+        return None, None, None
+
+    for tok in tokens:
+        if tok.role == "negated" or tok.cleaned.rstrip("+#") == omitted_norm:
+            continue
+        replacement_cue = re.search(r"(?:改走|改下|换成|而是走)\s*$", question[:tok.start])
+        if tok.side_hint == before_board.turn or (tok.side_hint is None and replacement_cue):
+            return before_board, None, f"在 {last_move_san or '上一步'} 走前的局面上，{SIDE_ZH[before_board.turn]}无法合法走出 {tok.cleaned}。"
+
+    opponents = [
+        tok for tok in tokens
+        if tok.role != "negated" and tok.cleaned.rstrip("+#") != omitted_norm
+        and tok.side_hint in (None, not before_board.turn)
+    ]
+    if not opponents:
+        return None, None, None
+    if before_board.is_check():
+        return before_board, None, f"{SIDE_ZH[before_board.turn]}此时正在被将军，必须先应将，不能跳过这一步让对手行棋。"
 
     null_board = before_board.copy(stack=False)
     null_board.push(chess.Move.null())
-
-    # 优先匹配非否定、符合对手行棋方的候选着法
-    ordered_tokens = [t for t in tokens if t.role != "negated"] + [
-        t for t in tokens if t.role == "negated"
-    ]
-    for tok in ordered_tokens:
-        if tok.cleaned.rstrip("+#") == omitted_norm:
-            continue
-        if tok.side_hint is not None and tok.side_hint != null_board.turn:
-            continue
+    null_board.halfmove_clock = before_board.halfmove_clock
+    for tok in opponents:
         mv = parse_legal_san(null_board, tok.cleaned)
         if mv is not None:
-            return null_board, mv
+            return null_board, mv, None
 
-    return None, None
+    tried = "、".join(tok.cleaned for tok in opponents)
+    return null_board, None, f"在省略 {last_move_san or '上一步'} 的假设盘面上，{SIDE_ZH[null_board.turn]}无法合法走出 {tried}。"
+
+
+def extract_counterfactual_opponent_move(
+    question: str, before_board: Optional[chess.Board], last_move_san: Optional[str],
+) -> tuple[Optional[chess.Board], Optional[chess.Move]]:
+    board, move, _ = _resolve_counterfactual(question, before_board, last_move_san)
+    return (board, move) if move is not None else (None, None)
 
 
 def extract_candidate_move_from_question(
@@ -271,7 +296,7 @@ def extract_candidate_move_from_question(
         t for t in tokens if t.role == "neutral"
     ]
     negated = [t for t in tokens if t.role == "negated"]
-    token_groups = [non_negated, negated] if non_negated else [negated]
+    candidates = non_negated or negated
 
     is_retro = any(h in question for h in RETROSPECTIVE_HINTS)
     boards_default = (
@@ -280,32 +305,29 @@ def extract_candidate_move_from_question(
         else [b for b in (base_board, before_board) if b is not None]
     )
 
-    for group in token_groups:
-        if not group:
-            continue
-        # 第 1 轮：精确匹配 SAN + 行棋方提示
-        for tok in group:
-            boards_for_tok = [
-                b
-                for b in boards_default
-                if tok.side_hint is None or b.turn == tok.side_hint
-            ]
-            for board in boards_for_tok:
-                mv = parse_legal_san(board, tok.cleaned)
-                if mv is not None and board.san(mv).rstrip("+#") == tok.cleaned.rstrip("+#"):
-                    return board, mv
+    # 第 1 轮：精确匹配 SAN + 行棋方提示
+    for tok in candidates:
+        boards_for_tok = [
+            b
+            for b in boards_default
+            if tok.side_hint is None or b.turn == tok.side_hint
+        ]
+        for board in boards_for_tok:
+            mv = parse_legal_san(board, tok.cleaned)
+            if mv is not None and board.san(mv).rstrip("+#") == tok.cleaned.rstrip("+#"):
+                return board, mv
 
-        # 第 2 轮：宽松匹配（兼容漏写 x 或 +）
-        for tok in group:
-            boards_for_tok = [
-                b
-                for b in boards_default
-                if tok.side_hint is None or b.turn == tok.side_hint
-            ]
-            for board in boards_for_tok:
-                mv = parse_legal_san(board, tok.cleaned)
-                if mv is not None:
-                    return board, mv
+    # 第 2 轮：宽松匹配（兼容漏写 x 或 +）
+    for tok in candidates:
+        boards_for_tok = [
+            b
+            for b in boards_default
+            if tok.side_hint is None or b.turn == tok.side_hint
+        ]
+        for board in boards_for_tok:
+            mv = parse_legal_san(board, tok.cleaned)
+            if mv is not None:
+                return board, mv
 
     return None, None
 
@@ -336,7 +358,8 @@ def _build_qa_system_prompt(persona: CoachPersona) -> str:
 1. **严格基于输入引擎事实**：你提到的所有评估结论、棋子坐标、威胁与续着，必须 100% 源自输入 JSON 中的事实与 `referenced_squares`，严禁自行算棋脑补变化！
 2. **绝不因果倒置**：如果输入区分了 `what_mover_hoped_for`（表面想法）和 `why_this_move_fails`（真正吃亏的原因），只能用前者说明“这步看着顺手的地方”，用后者说明“为什么不行”。
 3. **严格遵守终局与反事实盘面设定**：
-   - 若输入标明当前盘面已是终局（将死/逼和/子力不足等，合法着数为 0），直接说明终局结果，严禁推荐继续走棋！
+   - 若输入标明当前盘面已是终局（包括将死、逼和和自动和棋），直接说明终局结果，严禁推荐继续走棋！
+   - 沙盒中的 step_facts 按实际顺序逐步评价，sequence_assessment 是起始方走完整段后的结果，每步评价只属于当步行棋方。
    - 当输入 `mode="counterfactual_without_last_move"` 时，引擎已按玩家假设移除上一步并在假设盘面实算了对手走法的直接与后续威胁，请严格据此作答。
 4. **视觉箭头克制精准**：挑选 1~3 条来自 `candidate_arrows` 的箭头（保持原方向与原 `brush`）与 0~2 个 `highlights`。
 5. **支线走法原样引用**：若希望玩家查看演示支线，在 `variation_branch_id` 中选择输入 `variations` 里存在的 `branch_id`，并原样复制其 `moves_san`（可取前缀 3~5 步）填入 `variation_moves`！
@@ -404,33 +427,11 @@ def _build_deterministic_qa_fallback(
     anchor_fen: str,
     variations: list[VariationBranch],
     current_threats: list[str],
-    terminal_message: Optional[str] = None,
     evaluated_sequence_san: Optional[list[str]] = None,
     sandbox_error_index: Optional[int] = None,
     sandbox_error_token: Optional[str] = None,
-    first_step_fact: Optional[MoveFact] = None,
 ) -> PositionAskResponse:
     seq_san = evaluated_sequence_san or []
-
-    # 0. 纯终局局面咨询兜底（杜绝向无合法着盘面推荐“稳健出子”）
-    if terminal_message is not None and analyzed_fact is None:
-        return PositionAskResponse(
-            answer=terminal_message,
-            analyzed_move_san=None,
-            verdict=None,
-            win_delta=None,
-            best_move_san=None,
-            anchor_fen=anchor_fen,
-            arrows=[],
-            highlights=[],
-            variation_label=None,
-            variation_anchor_fen=None,
-            variation_moves=[],
-            evaluated_sequence_san=seq_san,
-            sandbox_error_index=sandbox_error_index,
-            sandbox_error_token=sandbox_error_token,
-            degraded_fallback=True,
-        )
 
     if analyzed_fact is not None:
         mv = analyzed_fact.san
@@ -499,7 +500,8 @@ def _build_deterministic_qa_fallback(
                     f"虽然 {mv} 已经是当前局面下能走的相对最好应对，但整体仍处必败局面：{cont.summary}。{err_suffix}"
                 ).strip()
             else:
-                intent_str = (
+                forced_mate = next((t for t in analyzed_fact.tactics if t.motif == TacticalMotifType.MATE_THREAT), None)
+                intent_str = forced_mate.fact_summary if forced_mate else (
                     analyzed_fact.intents[0].fact_summary
                     if analyzed_fact.intents
                     else "保持了局面平衡与健康阵型"
@@ -570,7 +572,7 @@ def _build_deterministic_qa_fallback(
         anchor_fen=anchor_fen,
         arrows=[],
         highlights=[],
-        variation_label=f"推荐计划参考：{best_move_san}" if best_var and best_move_san else None,
+        variation_label=f"参考变化：{best_var.moves_san[0]}" if best_var and best_var.moves_san else None,
         variation_anchor_fen=best_var.anchor_fen if best_var else None,
         variation_moves=best_var.moves_san[:5] if best_var else [],
         evaluated_sequence_san=seq_san,
@@ -607,7 +609,7 @@ def _detect_immediate_opponent_threats(board: chess.Board) -> list[str]:
 def _detect_quiet_follow_up_threats(
     board_after_hyp: chess.Board,
     hyp_mover_color: chess.Color,
-    hyp_move: chess.Move,
+    before_hyp: chess.Board,
 ) -> tuple[list[str], list[BoardArrow]]:
     """
     检查反事实假设步（如 ...Re7）走完后，即使当下没有将军或吃子，
@@ -620,9 +622,11 @@ def _detect_quiet_follow_up_threats(
 
     probe = board_after_hyp.copy(stack=False)
     probe.push(chess.Move.null())
-    if probe.turn != hyp_mover_color:
+    probe.halfmove_clock = board_after_hyp.halfmove_clock
+    if probe.turn != hyp_mover_color or probe.is_game_over():
         return threats, arrows
 
+    retained_mates: list[str] = []
     mate_sans: list[str] = []
     promo_sans: list[str] = []
     for mv in probe.legal_moves:
@@ -630,7 +634,13 @@ def _detect_quiet_follow_up_threats(
         b_next.push(mv)
         if b_next.is_checkmate():
             san = probe.san(mv)
-            mate_sans.append(san)
+            old = before_hyp.copy(stack=False)
+            if old.is_legal(mv):
+                old.push(mv)
+            if old.is_checkmate():
+                retained_mates.append(san)
+            else:
+                mate_sans.append(san)
             if len(arrows) < 2:
                 arrows.append(
                     BoardArrow(
@@ -644,6 +654,8 @@ def _detect_quiet_follow_up_threats(
 
     if mate_sans:
         threats.append(f"威胁下一步走出 {', '.join(mate_sans[:2])} 直接将死")
+    if retained_mates:
+        threats.append(f"保留了原有的将死威胁 {', '.join(retained_mates[:2])}")
     if promo_sans:
         threats.append(f"威胁下一步 {', '.join(promo_sans[:2])} 强行升变")
 
@@ -664,7 +676,6 @@ def _validate_qa_llm_output(
     current_threats: list[str],
     allows_checkmate: bool,
     allows_stalemate: bool,
-    terminal_message: Optional[str] = None,
     evaluated_sequence_san: Optional[list[str]] = None,
     sandbox_error_index: Optional[int] = None,
     sandbox_error_token: Optional[str] = None,
@@ -677,7 +688,6 @@ def _validate_qa_llm_output(
             anchor_fen=anchor_fen,
             variations=variations,
             current_threats=current_threats,
-            terminal_message=terminal_message,
             evaluated_sequence_san=evaluated_sequence_san,
             sandbox_error_index=sandbox_error_index,
             sandbox_error_token=sandbox_error_token,
@@ -691,6 +701,7 @@ def _validate_qa_llm_output(
         allowed_squares=allowed_squares,
         allows_checkmate=allows_checkmate,
         allows_stalemate=allows_stalemate,
+        frame=chess.Board(anchor_fen),
     )
     if prose_err is not None:
         logger.warning("QA prose hallucination (%s); degrading to deterministic fallback", prose_err)
@@ -701,7 +712,6 @@ def _validate_qa_llm_output(
             anchor_fen=anchor_fen,
             variations=variations,
             current_threats=current_threats,
-            terminal_message=terminal_message,
             evaluated_sequence_san=evaluated_sequence_san,
             sandbox_error_index=sandbox_error_index,
             sandbox_error_token=sandbox_error_token,
@@ -814,6 +824,58 @@ def _validate_qa_llm_output(
     )
 
 
+def _qa_variation(
+    board: chess.Board, pv: list[str], branch_id: Literal["best_line", "continuation_line"],
+) -> Optional[VariationBranch]:
+    uci, san, boards = rollout_pv(board, pv, max_plies=5)
+    if not uci:
+        return None
+    end = boards[-1]
+    outcome = end.outcome(claim_draw=False)
+    label = "引擎推荐计划" if branch_id == "best_line" else "假设盘面演示"
+    return VariationBranch(
+        branch_id=branch_id, anchor="before_move", anchor_fen=board.fen(), end_fen=end.fen(),
+        moves_uci=uci, moves_san=san, summary=f"{label} {' '.join(san)}",
+        end_termination=termination_to_str(outcome.termination) if outcome else None,
+        end_winner=winner_to_str(outcome.winner) if outcome else None,
+        material_diff_mover_cp=material_balance_cp(end, board.turn) - material_balance_cp(board, board.turn),
+    )
+
+
+def _sequence_assessment(facts: list[MoveFact]) -> SandboxStep:
+    first, last = facts[0], facts[-1]
+    change = last.win_pct_white_after - first.win_pct_white_before
+    delta = round(change if first.mover == "white" else -change, 2)
+    verdict: VerdictType = "good"
+    for threshold, grade in ((-20, "blunder"), (-10, "mistake"), (-5, "inaccuracy"), (-1.5, "playable")):
+        if delta <= threshold:
+            verdict = grade
+            break
+    return SandboxStep(san=" ".join(f.san for f in facts), mover=first.mover, verdict=verdict, win_delta=delta)
+
+
+def _attach_sequence_result(response: PositionAskResponse, facts: list[MoveFact]) -> PositionAskResponse:
+    if not facts:
+        return response
+    response.verdict_mover = facts[0].mover
+    response.step_results = [
+        SandboxStep(san=f.san, mover=f.mover, verdict=_category_to_verdict(f.category, f.mover_win_delta),
+                    win_delta=f.mover_win_delta, best_move_san=f.best_move_san or None)
+        for f in facts
+    ]
+    if len(facts) > 1:
+        assessment = _sequence_assessment(facts)
+        response.win_delta = assessment.win_delta
+        response.verdict = assessment.verdict
+        if response.degraded_fallback:
+            errors = [f for f in facts if f.category in (MoveCategory.BLUNDER, MoveCategory.MISTAKE, MoveCategory.INACCURACY)]
+            if errors:
+                worst = min(errors, key=lambda f: f.mover_win_delta)
+                side = "白方" if worst.mover == "white" else "黑方"
+                response.answer += f" 这段试走中，{side}的 {worst.san} 损失最大（{abs(worst.mover_win_delta):.1f} 个胜率百分点）。"
+    return response
+
+
 class PositionQAService:
     def __init__(
         self,
@@ -833,9 +895,25 @@ class PositionQAService:
             raise ValueError(f"无效的基准 FEN：{exc}") from exc
         validate_chess_board(base_board, "基准 FEN")
 
+        if req.position_history:
+            replay = chess.Board(req.position_history.start_fen)
+            validate_chess_board(replay, "历史起始 FEN")
+            for token in req.position_history.moves_san:
+                mv = parse_legal_san(replay, token)
+                if mv is None:
+                    raise ValueError("局面历史包含非法着法")
+                replay.push(mv)
+            if replay.fen() != base_board.fen():
+                raise ValueError("局面历史与基准盘面不一致")
+            base_board = replay
+
         before_board: Optional[chess.Board] = None
         inferred_last_san: Optional[str] = None
-        if req.before_move_fen:
+        if base_board.move_stack:
+            before_board = base_board.copy(stack=True)
+            last = before_board.pop()
+            inferred_last_san = before_board.san(last)
+        elif req.before_move_fen:
             try:
                 cand_before = chess.Board(req.before_move_fen)
                 validate_chess_board(cand_before, "前置 FEN")
@@ -848,6 +926,14 @@ class PositionQAService:
             except ValueError:
                 before_board = None
 
+        base_is_terminal = base_board.is_game_over(claim_draw=False)
+        if base_is_terminal and (req.sandbox_moves_san or not any(h in req.question for h in RETROSPECTIVE_HINTS)):
+            return PositionAskResponse(
+                answer=_format_terminal_consultation_answer(base_board), anchor_fen=base_board.fen(),
+                sandbox_error_index=0 if req.sandbox_moves_san else None,
+                sandbox_error_token=req.sandbox_moves_san[0] if req.sandbox_moves_san else None,
+            )
+
         # === 第 1 步：解析玩家棋盘试下步，或识别反事实假设，或从问题文本提取候选着法 ===
         target_board: Optional[chess.Board] = None
         candidate_moves: list[chess.Move] = []
@@ -859,9 +945,9 @@ class PositionQAService:
         counterfactual_opp_move: Optional[chess.Move] = None
 
         if req.sandbox_moves_san:
-            probe = base_board.copy(stack=False)
-            sandbox_boards = [probe.copy(stack=False)]
-            for idx, raw_san in enumerate(req.sandbox_moves_san[:6]):
+            probe = base_board.copy(stack=True)
+            sandbox_boards = [probe.copy(stack=True)]
+            for idx, raw_san in enumerate(req.sandbox_moves_san):
                 mv = parse_legal_san(probe, raw_san)
                 if mv is None:
                     sandbox_error_index = idx
@@ -870,7 +956,7 @@ class PositionQAService:
                 candidate_sans.append(probe.san(mv))
                 candidate_moves.append(mv)
                 probe.push(mv)
-                sandbox_boards.append(probe.copy(stack=False))
+                sandbox_boards.append(probe.copy(stack=True))
 
             # 若沙盒第 1 步即非法（含空着 "--"），直接安全返回错误提示，绝不崩溃或传空着进分析器！
             if not candidate_moves:
@@ -890,9 +976,11 @@ class PositionQAService:
                 )
             target_board = base_board
         else:
-            cf_board, cf_mv = extract_counterfactual_opponent_move(
+            cf_board, cf_mv, cf_error = _resolve_counterfactual(
                 req.question, before_board, inferred_last_san
             )
+            if cf_error and cf_board is not None:
+                return PositionAskResponse(answer=cf_error, anchor_fen=cf_board.fen())
             if cf_board is not None and cf_mv is not None:
                 counterfactual_null_board = cf_board
                 counterfactual_opp_move = cf_mv
@@ -904,13 +992,13 @@ class PositionQAService:
                     target_board = matched_board
                     candidate_moves = [matched_move]
                     candidate_sans = [matched_board.san(matched_move)]
-                    b_after_m = matched_board.copy(stack=False)
+                    b_after_m = matched_board.copy(stack=True)
                     b_after_m.push(matched_move)
-                    sandbox_boards = [matched_board.copy(stack=False), b_after_m]
+                    sandbox_boards = [matched_board, b_after_m]
 
         # === 第 2 步：运行 StockfishPool + 语义提取器获取 100% 确定性事实 ===
         analyzed_fact: Optional[MoveFact] = None
-        first_step_fact: Optional[MoveFact] = None
+        step_facts: list[MoveFact] = []
         verdict: Optional[VerdictType] = None
         variations: list[VariationBranch] = []
         allowed_squares: set[str] = set()
@@ -918,7 +1006,6 @@ class PositionQAService:
         fallback_arrows: list[BoardArrow] = []
         current_threats: list[str] = []
         best_move_san: Optional[str] = None
-        terminal_message: Optional[str] = None
         allows_checkmate = False
         allows_stalemate = False
 
@@ -944,7 +1031,7 @@ class PositionQAService:
             ev_cf_before = evals[0]
             ev_cf_after = evals[1]
 
-            hyp_tactics, hyp_arrows = detect_move_tactics(
+            hyp_tactics, _ = detect_move_tactics(
                 counterfactual_null_board,
                 counterfactual_opp_move,
                 board_after_hyp,
@@ -977,8 +1064,8 @@ class PositionQAService:
                         attacked_targets.append(piece_label(ap, atk_sq))
 
             # 安静着后续威胁检测（如 ...Re7 威胁下一步 Re1# 一步将死！）
-            quiet_threats, quiet_arrows = _detect_quiet_follow_up_threats(
-                board_after_hyp, hyp_color, counterfactual_opp_move
+            quiet_threats, _ = _detect_quiet_follow_up_threats(
+                board_after_hyp, hyp_color, counterfactual_null_board
             )
             hyp_sign = 1 if hyp_color == chess.WHITE else -1
             engine_forced_mate = (
@@ -988,13 +1075,18 @@ class PositionQAService:
             if engine_forced_mate and not quiet_threats and not gives_mate:
                 quiet_threats.append(f"形成 {abs(ev_cf_after.mate_white or 1)} 步强制杀棋攻势")
 
+            captured_sq = move_captured_square(counterfactual_null_board, counterfactual_opp_move)
+            hyp_outcome = board_after_hyp.outcome(claim_draw=False)
             has_real_threat = bool(
-                gives_mate or hyp_tactics or gives_check or attacked_targets or quiet_threats
+                captured_sq is not None or gives_mate or hyp_tactics or gives_check or attacked_targets or quiet_threats
             )
             allows_checkmate = bool(gives_mate or engine_forced_mate or any("将死" in q for q in quiet_threats))
             allows_stalemate = board_after_hyp.is_stalemate()
 
             threat_parts: list[str] = []
+            if captured_sq is not None:
+                victim = counterfactual_null_board.piece_at(captured_sq)
+                threat_parts.append(f"本步已吃掉{piece_label(victim, captured_sq)}（本地交换评估 {see_move(counterfactual_null_board, counterfactual_opp_move):+d} 厘兵）")
             if gives_mate:
                 threat_parts.append("直接将死")
             elif gives_check:
@@ -1005,45 +1097,27 @@ class PositionQAService:
                 threat_parts.append(f"直接瞄准 {', '.join(attacked_targets)}")
 
             threat_conclusion = (
-                f"在没有 {inferred_last_san or '上一步'} 的盘面上，{hyp_san} 确实制造了直接威胁："
+                f"在没有 {inferred_last_san or '上一步'} 的盘面上，{hyp_san} 的具体效果："
                 + "；".join(threat_parts)
                 if has_real_threat
                 else f"在没有 {inferred_last_san or '上一步'} 的盘面上，{hyp_san} 既没有将军、直接一步杀或升变威胁，也没有形成牵制、击双或打击无保护/高价值棋子，基本构不成实质威胁。"
             )
 
+            if hyp_outcome and hyp_outcome.winner is None:
+                term = TERMINATION_ZH.get(termination_to_str(hyp_outcome.termination), "和棋")
+                threat_conclusion = f"在没有 {inferred_last_san or '上一步'} 的盘面上，{hyp_san} 直接造成{term}，对局判和。"
+                has_real_threat = False
+                hyp_tactics, quiet_threats = [], []
+
             anchor_fen = counterfactual_null_board.fen()
             cf_uci_seq = [counterfactual_opp_move.uci()] + (
                 ev_cf_after.best_line.pv_uci[:4] if ev_cf_after.lines else []
             )
-            b_roll = counterfactual_null_board.copy(stack=False)
-            cf_san_seq: list[str] = []
-            cf_valid_uci: list[str] = []
-            for uci_tok in cf_uci_seq:
-                try:
-                    m_r = chess.Move.from_uci(uci_tok)
-                    if not bool(m_r) or m_r not in b_roll.legal_moves:
-                        break
-                    cf_san_seq.append(b_roll.san(m_r))
-                    cf_valid_uci.append(uci_tok)
-                    allowed_squares.add(uci_tok[:2])
-                    allowed_squares.add(uci_tok[2:4])
-                    b_roll.push(m_r)
-                except ValueError:
-                    break
-
-            if cf_san_seq:
-                variations = [
-                    VariationBranch(
-                        branch_id="continuation_line",
-                        anchor="before_move",
-                        anchor_fen=anchor_fen,
-                        moves_uci=cf_valid_uci,
-                        moves_san=cf_san_seq,
-                        end_fen=b_roll.fen(),
-                        material_diff_mover_cp=0,
-                        summary=f"假设盘面演示 {' '.join(cf_san_seq)}",
-                    )
-                ]
+            cf_branch = _qa_variation(counterfactual_null_board, cf_uci_seq, "continuation_line")
+            if cf_branch is not None:
+                variations = [cf_branch]
+                for uci in cf_branch.moves_uci:
+                    allowed_squares.update((uci[:2], uci[2:4]))
 
             best_opp_without = ""
             if ev_cf_before.best_move_uci:
@@ -1065,12 +1139,7 @@ class PositionQAService:
                     brush=main_brush,
                 )
             ]
-            for a in hyp_arrows[:2]:
-                _register_arrow(a.orig, a.dest, a.brush)
-                fallback_arrows.append(BoardArrow(orig=a.orig, dest=a.dest, brush=a.brush))
-            for qa in quiet_arrows[:2]:
-                _register_arrow(qa.orig, qa.dest, qa.brush)
-                fallback_arrows.append(qa)
+            # 当前锚点在假设着之前；后续威胁通过文字和可回放支线表达。
 
             qa_payload = {
                 "mode": "counterfactual_without_last_move",
@@ -1098,49 +1167,20 @@ class PositionQAService:
             current_threats = [threat_conclusion]
 
         elif target_board is not None and candidate_moves:
-            # 候选步 / 多步沙盒分析：保留每一步棋盘，始终评价玩家实际到达的末端盘面！
-            # 若序列长度 >= 2，同时评价首步（对玩家起点想法的评价）与末端着法（实际落脚局面）
-            eval_indices = sorted({0, 1, len(sandbox_boards) - 2, len(sandbox_boards) - 1})
-            evals = await self._pool.analyze_batch(
-                [(i, sandbox_boards[i].fen(), False) for i in eval_indices]
+            evals = await self._pool.analyze_board_batch(
+                [(idx, board, False) for idx, board in enumerate(sandbox_boards)]
             )
-
-            first_mv = candidate_moves[0]
-            first_step_fact = analyze_transition(
-                ply=max(1, sandbox_boards[0].fullmove_number * 2 - (1 if sandbox_boards[0].turn == chess.WHITE else 0)),
-                board_before=sandbox_boards[0],
-                move=first_mv,
-                eval_before=evals[0],
-                eval_after=evals[1],
-                opening=None,
-            )
-
-            if len(candidate_moves) == 1:
-                analyzed_fact = first_step_fact
-                tail_board_before = sandbox_boards[0]
-                tail_move = first_mv
-                tail_board_after = sandbox_boards[1]
-                ev_tail_before = evals[0]
-                ev_tail_after = evals[1]
-            else:
-                last_idx = len(candidate_moves) - 1
-                tail_board_before = sandbox_boards[last_idx]
-                tail_move = candidate_moves[last_idx]
-                tail_board_after = sandbox_boards[last_idx + 1]
-                ev_tail_before = evals[last_idx]
-                ev_tail_after = evals[last_idx + 1]
-                analyzed_fact = analyze_transition(
-                    ply=max(
-                        1,
-                        tail_board_before.fullmove_number * 2
-                        - (1 if tail_board_before.turn == chess.WHITE else 0),
-                    ),
-                    board_before=tail_board_before,
-                    move=tail_move,
-                    eval_before=ev_tail_before,
-                    eval_after=ev_tail_after,
-                    opening=None,
-                )
+            for idx, candidate in enumerate(candidate_moves):
+                before = sandbox_boards[idx]
+                step_facts.append(analyze_transition(
+                    ply=before.ply() + 1, board_before=before, move=candidate,
+                    eval_before=evals[idx], eval_after=evals[idx + 1],
+                ))
+            analyzed_fact = step_facts[-1]
+            tail_board_before, tail_board_after = sandbox_boards[-2:]
+            tail_move = candidate_moves[-1]
+            ev_tail_before = evals[len(step_facts) - 1]
+            ev_tail_after = evals[len(step_facts)]
 
             verdict = _category_to_verdict(analyzed_fact.category, analyzed_fact.mover_win_delta)
             best_move_san = analyzed_fact.best_move_san or None
@@ -1148,7 +1188,7 @@ class PositionQAService:
 
             # 非终局步补全对手回应与最佳着法分支（终局已结束无需补无意义分支）
             if not variations and not analyzed_fact.termination_after:
-                is_pos = verdict == "good"
+                is_pos = verdict in ("good", "playable")
                 extra_vars, extra_tacs, extra_arrs = compare_critical_branches(
                     tail_board_before,
                     tail_move,
@@ -1174,10 +1214,10 @@ class PositionQAService:
                 analyzed_fact.uci[:2],
                 analyzed_fact.uci[2:4],
             }
-            if first_step_fact is not None:
-                allowed_squares.update(first_step_fact.referenced_squares)
+            for step_fact in step_facts:
+                allowed_squares.update(step_fact.referenced_squares)
             for a in analyzed_fact.candidate_arrows:
-                if a.ply_offset == 0:
+                if a.ply_offset == 0 and a.anchor == "after_move":
                     _register_arrow(a.orig, a.dest, a.brush)
             _register_arrow(
                 analyzed_fact.uci[:2],
@@ -1189,7 +1229,7 @@ class PositionQAService:
                     if len(uci) >= 4:
                         allowed_squares.add(uci[:2])
                         allowed_squares.add(uci[2:4])
-                if v.moves_uci and len(v.moves_uci[0]) >= 4:
+                if v.anchor == "after_move" and v.moves_uci and len(v.moves_uci[0]) >= 4:
                     vb = (
                         ArrowBrush.THREAT_RED
                         if v.branch_id == "punishment_line"
@@ -1203,171 +1243,121 @@ class PositionQAService:
                 if a.ply_offset == 0 and a.anchor == "after_move"
             ][:2]
 
-            allows_checkmate = bool(
-                analyzed_fact.termination_after == "checkmate"
-                or analyzed_fact.mate_white_after is not None
-                or analyzed_fact.mate_white_before is not None
-                or any(t.motif in (TacticalMotifType.MATE_THREAT, TacticalMotifType.BACK_RANK_WEAKNESS) for t in analyzed_fact.tactics)
-                or any(v.end_termination == "checkmate" or any("#" in s for s in v.moves_san) for v in variations)
-            )
-            allows_stalemate = bool(
-                analyzed_fact.termination_after == "stalemate"
-                or any(v.end_termination == "stalemate" for v in variations)
-            )
+            allows_checkmate, allows_stalemate = _fact_supports_claims(analyzed_fact)
 
             qa_payload = {
                 "mode": "sandbox_sequence_analysis" if len(candidate_moves) > 1 else "candidate_move_analysis",
                 "sandbox_sequence_san": candidate_sans,
                 "sandbox_error_index": sandbox_error_index,
                 "sandbox_error_token": sandbox_error_token,
-                "verdict": verdict,
+                "last_move_verdict": verdict,
+                "sequence_assessment": _sequence_assessment(step_facts).model_dump() if len(step_facts) > 1 else None,
                 "move_fact": compact_fact_for_llm(analyzed_fact),
-                **(
-                    {"first_move_fact": compact_fact_for_llm(first_step_fact)}
-                    if len(candidate_moves) > 1 and first_step_fact is not None
-                    else {}
-                ),
+                "step_facts": [compact_fact_for_llm(step) for step in step_facts] if len(step_facts) > 1 else [],
                 "game_context": req.game_context or "",
             }
 
         else:
             # 泛问当前局面（首先检查是否已是终局盘面！）
             anchor_fen = base_board.fen()
-            ev_now = await self._pool.analyze_fen(anchor_fen)
-            if ev_now.is_terminal or base_board.is_game_over(claim_draw=False):
-                terminal_message = _format_terminal_consultation_answer(base_board)
-                allows_checkmate = base_board.is_checkmate()
-                allows_stalemate = base_board.is_stalemate()
-                qa_payload = {
-                    "mode": "terminal_position",
-                    "termination": ev_now.termination or "game_over",
-                    "winner": ev_now.terminal_winner,
-                    "legal_moves_count": 0,
-                    "terminal_summary": terminal_message,
-                    "referenced_squares": [],
-                    "game_context": req.game_context or "",
-                }
-            else:
-                current_threats = _detect_immediate_opponent_threats(base_board)
-                top_options: list[dict[str, Any]] = []
-                for line in ev_now.lines[:3]:
-                    if not line.pv_uci:
-                        continue
-                    b_copy = base_board.copy(stack=False)
-                    san_seq: list[str] = []
-                    for uci in line.pv_uci[:5]:
-                        try:
-                            m = chess.Move.from_uci(uci)
-                            if not bool(m) or m not in b_copy.legal_moves:
-                                break
-                            san_seq.append(b_copy.san(m))
-                            allowed_squares.add(uci[:2])
-                            allowed_squares.add(uci[2:4])
-                            b_copy.push(m)
-                        except ValueError:
-                            break
-                    if san_seq:
-                        top_options.append(
-                            {
-                                "rank": line.multipv,
-                                "move_san": san_seq[0],
-                                "line_san": san_seq,
-                                "win_pct_white": line.win_pct_white,
-                            }
-                        )
+            if base_is_terminal:
+                return PositionAskResponse(answer=_format_terminal_consultation_answer(base_board), anchor_fen=anchor_fen)
+            ev_now = await self._pool.analyze_board(base_board, has_history=bool(req.position_history))
+            current_threats = _detect_immediate_opponent_threats(base_board)
+            top_options: list[dict[str, Any]] = []
+            for line in ev_now.lines[:3]:
+                option = _qa_variation(base_board, line.pv_uci, "best_line")
+                if option is None:
+                    continue
+                if line is ev_now.best_line:
+                    variations = [option]
+                for uci in option.moves_uci:
+                    allowed_squares.update((uci[:2], uci[2:4]))
+                top_options.append({
+                    "rank": line.multipv, "move_san": option.moves_san[0],
+                    "line_san": option.moves_san, "win_pct_white": line.win_pct_white,
+                    "end_termination": option.end_termination, "end_winner": option.end_winner,
+                })
 
-                best_fact_dict: Optional[dict[str, Any]] = None
-                if ev_now.best_move_uci:
-                    best_mv = chess.Move.from_uci(ev_now.best_move_uci)
-                    best_move_san = base_board.san(best_mv)
-                    b_after_best = base_board.copy(stack=False)
-                    b_after_best.push(best_mv)
-                    ev_after_best = await self._pool.analyze_fen(b_after_best.fen())
-                    best_fact = analyze_transition(
-                        ply=max(
-                            1,
-                            base_board.fullmove_number * 2
-                            - (1 if base_board.turn == chess.WHITE else 0),
-                        ),
-                        board_before=base_board,
-                        move=best_mv,
-                        eval_before=ev_now,
-                        eval_after=ev_after_best,
+            best_fact_dict: Optional[dict[str, Any]] = None
+            if variations:
+                best_mv = chess.Move.from_uci(ev_now.best_move_uci)
+                best_move_san = base_board.san(best_mv)
+                b_after_best = base_board.copy(stack=True)
+                b_after_best.push(best_mv)
+                ev_after_best = await self._pool.analyze_board(b_after_best, has_history=bool(req.position_history))
+                best_fact = analyze_transition(
+                    ply=max(
+                        1,
+                        base_board.fullmove_number * 2
+                        - (1 if base_board.turn == chess.WHITE else 0),
+                    ),
+                    board_before=base_board,
+                    move=best_mv,
+                    eval_before=ev_now,
+                    eval_after=ev_after_best,
+                )
+                best_fact_dict = compact_fact_for_llm(best_fact)
+                allowed_squares.update(best_fact.referenced_squares)
+                _register_arrow(best_mv.uci()[:2], best_mv.uci()[2:4], ArrowBrush.BEST_GREEN)
+                # 推荐着尚未走出，不能注册走后盘面的攻击箭头。
+                fallback_arrows = [
+                    BoardArrow(
+                        orig=best_mv.uci()[:2],
+                        dest=best_mv.uci()[2:4],
+                        brush=ArrowBrush.BEST_GREEN,
                     )
-                    best_fact_dict = compact_fact_for_llm(best_fact)
-                    allowed_squares.update(best_fact.referenced_squares)
-                    _register_arrow(best_mv.uci()[:2], best_mv.uci()[2:4], ArrowBrush.BEST_GREEN)
-                    for a in best_fact.candidate_arrows:
-                        if a.ply_offset == 0:
-                            _register_arrow(a.orig, a.dest, a.brush)
-                    fallback_arrows = [
-                        BoardArrow(
-                            orig=best_mv.uci()[:2],
-                            dest=best_mv.uci()[2:4],
-                            brush=ArrowBrush.BEST_GREEN,
-                        )
-                    ]
-                    if top_options:
-                        variations = [
-                            VariationBranch(
-                                branch_id="best_line",
-                                anchor="before_move",
-                                anchor_fen=anchor_fen,
-                                moves_uci=ev_now.best_line.pv_uci[: len(top_options[0]["line_san"])],
-                                moves_san=top_options[0]["line_san"],
-                                end_fen=b_after_best.fen(),
-                                material_diff_mover_cp=0,
-                                summary=f"引擎推荐计划：{' '.join(top_options[0]['line_san'])}",
-                            )
-                        ]
-                    allows_checkmate = bool(
-                        ev_now.mate_white is not None
-                        or best_fact.termination_after == "checkmate"
-                        or any("#" in s for opt in top_options for s in opt["line_san"])
-                    )
-                    allows_stalemate = bool(best_fact.termination_after == "stalemate")
+                ]
+                allows_checkmate = bool(
+                    ev_now.mate_white is not None
+                    or best_fact.termination_after == "checkmate"
+                    or any("#" in s for opt in top_options for s in opt["line_san"])
+                )
+                allows_stalemate = bool(best_fact.termination_after == "stalemate" or any(
+                    opt["end_termination"] == "stalemate" for opt in top_options
+                ))
 
-                qa_payload = {
-                    "mode": "position_consultation",
-                    "turn": "white" if base_board.turn == chess.WHITE else "black",
-                    "legal_moves_count": ev_now.legal_moves_count,
-                    "win_pct_white": ev_now.win_pct_white,
-                    "immediate_opponent_threats": current_threats,
-                    "top_engine_options": top_options,
-                    "best_move_details": best_fact_dict,
-                    "variations": [
-                        {
-                            "branch_id": v.branch_id,
-                            "moves_san": v.moves_san,
-                            "summary": v.summary,
-                        }
-                        for v in variations
-                    ],
-                    "candidate_arrows": [
-                        {"orig": a.orig, "dest": a.dest, "brush": a.brush.value}
-                        for a in fallback_arrows
-                    ],
-                    "referenced_squares": sorted(allowed_squares),
-                    "game_context": req.game_context or "",
-                }
+            qa_payload = {
+                "mode": "position_consultation",
+                "turn": "white" if base_board.turn == chess.WHITE else "black",
+                "legal_moves_count": ev_now.legal_moves_count,
+                "win_pct_white": ev_now.win_pct_white,
+                "immediate_opponent_threats": current_threats,
+                "top_engine_options": top_options,
+                "best_move_details": best_fact_dict,
+                "variations": [
+                    {
+                        "branch_id": v.branch_id,
+                        "moves_san": v.moves_san,
+                        "summary": v.summary,
+                    }
+                    for v in variations
+                ],
+                "candidate_arrows": [
+                    {"orig": a.orig, "dest": a.dest, "brush": a.brush.value}
+                    for a in fallback_arrows
+                ],
+                "referenced_squares": sorted(allowed_squares),
+                "game_context": req.game_context or "",
+            }
 
         # === 第 3 步：按选中模型调用 DeepSeek / Gemini 生成针对性回答 + 护栏校验 ===
         spec = resolve_model_spec(req.model)
         client = None if self._disable_llm else self._providers.get_client(spec.provider)
         if client is None:
-            return _build_deterministic_qa_fallback(
+            response = _build_deterministic_qa_fallback(
                 analyzed_fact=analyzed_fact,
                 verdict=verdict,
                 best_move_san=best_move_san,
                 anchor_fen=anchor_fen,
                 variations=variations,
                 current_threats=current_threats,
-                terminal_message=terminal_message,
                 evaluated_sequence_san=candidate_sans,
                 sandbox_error_index=sandbox_error_index,
                 sandbox_error_token=sandbox_error_token,
-                first_step_fact=first_step_fact,
             )
+
+            return _attach_sequence_result(response, step_facts)
 
         persona = get_persona(req.persona)
         messages: list[dict[str, str]] = [
@@ -1404,7 +1394,7 @@ class PositionQAService:
                     continue
                 break
 
-        return _validate_qa_llm_output(
+        response = _validate_qa_llm_output(
             raw=raw_dict,
             analyzed_fact=analyzed_fact,
             verdict=verdict,
@@ -1417,11 +1407,12 @@ class PositionQAService:
             current_threats=current_threats,
             allows_checkmate=allows_checkmate,
             allows_stalemate=allows_stalemate,
-            terminal_message=terminal_message,
             evaluated_sequence_san=candidate_sans,
             sandbox_error_index=sandbox_error_index,
             sandbox_error_token=sandbox_error_token,
         )
+
+        return _attach_sequence_result(response, step_facts)
 
 
 _global_qa_service: Optional[PositionQAService] = None

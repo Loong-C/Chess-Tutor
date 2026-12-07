@@ -44,6 +44,7 @@ export interface QaPreviewState {
   active: boolean;
   messageId: string | null;
   label: string;
+  shapeFen: string;
   fens: string[];
   lastMoves: ([Key, Key] | undefined)[];
   sans: string[];
@@ -157,6 +158,7 @@ const EMPTY_QA_PREVIEW: QaPreviewState = {
   active: false,
   messageId: null,
   label: '',
+  shapeFen: '',
   fens: [],
   lastMoves: [],
   sans: [],
@@ -494,6 +496,7 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
   makeSandboxMove: (orig, dest) => {
     const state = get();
     const view = selectBoardView(state);
+    if (!view.dests.get(orig)?.includes(dest)) return;
     const chess = new Chess(view.fen);
     let move;
     try {
@@ -622,6 +625,7 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
       qaPreview: {
         active: true,
         messageId,
+        shapeFen: resp.anchor_fen,
         label: resp.variation_label || '教练问答演示',
         fens,
         lastMoves,
@@ -708,13 +712,14 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
 
 // === 纯函数派生视图选择器 ===
 
-function computeLegalDests(fen: string): {
+function computeLegalDests(fen: string, fivefold = false): {
   turnColor: 'white' | 'black';
   dests: Map<Key, Key[]>;
 } {
   const chess = new Chess(fen);
   const dests = new Map<Key, Key[]>();
-  const moves = chess.moves({ verbose: true });
+  const automaticDraw = fivefold || chess.isInsufficientMaterial() || Number(fen.split(" ")[4]) >= 150;
+  const moves = automaticDraw ? [] : chess.moves({ verbose: true });
   for (const m of moves) {
     const from = m.from as Key;
     const list = dests.get(from) ?? [];
@@ -770,6 +775,19 @@ export function selectBoardView(state: ReviewStoreState): DerivedBoardView {
   const mainLastMove: [Key, Key] | undefined =
     snap?.from_sq && snap?.to_sq ? [snap.from_sq as Key, snap.to_sq as Key] : undefined;
 
+  function legalDestsAt(path: string[], cursor: number) {
+    const fen = path[cursor] ?? mainFen;
+    if (Number(fen.split(' ')[4]) < 16) return computeLegalDests(fen);
+    const root = state.plies.findIndex((ply) => ply.fen === path[0]);
+    const knownFens = [
+      ...state.plies.slice(0, Math.max(0, root)).map((ply) => ply.fen),
+      ...path.slice(0, cursor + 1),
+    ];
+    const positionKey = (value: string) => value.split(' ').slice(0, 4).join(' ');
+    const key = positionKey(fen);
+    return computeLegalDests(fen, knownFens.filter((value) => positionKey(value) === key).length >= 5);
+  }
+
   const applyHoverOverlay = (
     baseShapes: DrawShape[],
     badgeShape?: DrawShape
@@ -785,9 +803,9 @@ export function selectBoardView(state: ReviewStoreState): DerivedBoardView {
     const qp = state.qaPreview;
     const fen = qp.fens[qp.cursor] ?? mainFen;
     const lastMove = qp.lastMoves[qp.cursor];
-    const { turnColor, dests } = computeLegalDests(fen);
+    const { turnColor, dests } = legalDestsAt(qp.fens, qp.cursor);
     const baseShapes =
-      qp.cursor === 0 ? toDrawShapes(qp.arrows, qp.highlights) : [];
+      fen === qp.shapeFen ? toDrawShapes(qp.arrows, qp.highlights) : [];
     return {
       fen,
       lastMove,
@@ -807,7 +825,7 @@ export function selectBoardView(state: ReviewStoreState): DerivedBoardView {
   if (state.mode === 'SANDBOX' && state.sandbox.fens.length > 0) {
     const fen = state.sandbox.fens[state.sandbox.cursor] ?? mainFen;
     const lastMove = state.sandbox.lastMoves[state.sandbox.cursor];
-    const { turnColor, dests } = computeLegalDests(fen);
+    const { turnColor, dests } = legalDestsAt(state.sandbox.fens, state.sandbox.cursor);
     const seqText = state.sandbox.movesSan.slice(0, state.sandbox.cursor).join(' ');
     return {
       fen,
@@ -832,7 +850,7 @@ export function selectBoardView(state: ReviewStoreState): DerivedBoardView {
     const sb = state.storyboard;
     const fen = sb.variationFens[sb.variationCursor] ?? mainFen;
     const lastMove = sb.variationLastMoves[sb.variationCursor];
-    const { turnColor, dests } = computeLegalDests(fen);
+    const { turnColor, dests } = legalDestsAt(sb.variationFens, sb.variationCursor);
 
     const hasVar = sb.variationSans.length > 0;
     const atAnchor = sb.variationCursor === 0;
@@ -845,8 +863,6 @@ export function selectBoardView(state: ReviewStoreState): DerivedBoardView {
       shapes = toDrawShapes(beat.arrows, beat.highlights);
     } else if (beat.apply_shapes_at === 'variation_end' && atEnd) {
       shapes = toDrawShapes(beat.arrows, beat.highlights);
-    } else if (atAnchor && beat.arrows.length > 0) {
-      shapes = toDrawShapes(beat.arrows.slice(0, 1), beat.highlights.slice(0, 1));
     }
 
     const isOnMainPostBoard = beat.anchor === 'after_move' && atAnchor;
@@ -885,7 +901,7 @@ export function selectBoardView(state: ReviewStoreState): DerivedBoardView {
   }
 
   // 3. 主线常规浏览模式
-  const { turnColor, dests } = computeLegalDests(mainFen);
+  const { turnColor, dests } = legalDestsAt([mainFen], 0);
   let shapes: DrawShape[] = [];
   let badgeShape: DrawShape | undefined;
   if (state.currentPly > 0) {
@@ -893,7 +909,7 @@ export function selectBoardView(state: ReviewStoreState): DerivedBoardView {
       shapes = toDrawShapes(comm.arrows, comm.highlights);
     } else if (fact) {
       shapes = toDrawShapes(
-        fact.candidate_arrows.slice(0, 2).map((a) => ({
+        fact.candidate_arrows.filter((a) => a.anchor !== 'before_move' && !a.ply_offset).slice(0, 2).map((a) => ({
           orig: a.orig,
           dest: a.dest,
           brush: a.brush,

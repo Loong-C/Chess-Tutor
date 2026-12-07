@@ -16,6 +16,7 @@ from app.symbolic.board_diff import (
     PIECE_ZH,
     SIDE_ZH,
     best_capture_on_square,
+    castling_rook_move,
     is_piece_capture_pin_legal,
     material_balance_cp,
     max_attacker_see_on_square,
@@ -174,6 +175,8 @@ def detect_pins_and_skewers(
                     # 说明兵具体丧失的斜吃/推进自由度
                     if df == 0:
                         pin_desc = f"后面是{piece_label(p2, sq2)}，该兵无法斜向吃子离开 {chess.FILE_NAMES[chess.square_file(sq1)]} 线"
+                    elif dr == 0:
+                        pin_desc = f"后面是{piece_label(p2, sq2)}，该兵被钉在横线上，不能推进或斜吃"
                     else:
                         pin_desc = f"后面是{piece_label(p2, sq2)}，该兵被钉在斜线上无法自由推进或偏离吃子"
                     is_forced_pin = not p1_can_capture_pinner
@@ -269,9 +272,20 @@ def detect_pins_and_skewers(
                 if p1_cap_pinner is not None and see_move(probe_def, p1_cap_pinner) >= 0:
                     continue
 
-                temp = board.copy(stack=False)
-                temp.remove_piece_at(sq1)
-                see_back = see_move(temp, chess.Move(s_sq, sq2))
+                # 验证前子每种解围方式之后，攻击者是否仍能兑现收益。
+                gains = []
+                for reply in def_legal_moves:
+                    reply_board = probe_def.copy(stack=False)
+                    reply_board.push(reply)
+                    targets = [sq2] if reply.from_square == sq1 else [sq1, sq2]
+                    gains.append(max((
+                        see_move(reply_board, capture)
+                        for capture in reply_board.generate_legal_captures(
+                            from_mask=chess.BB_SQUARES[s_sq]
+                        )
+                        if capture.to_square in targets
+                    ), default=0))
+                see_back = min(gains, default=0)
                 if see_back >= 200:
                     facts.append(
                         TacticalFact(
@@ -285,7 +299,7 @@ def detect_pins_and_skewers(
                             see_gain_cp=see_back,
                             fact_summary=(
                                 f"{piece_label(slider, s_sq)}串击{piece_label(p1, sq1)}，"
-                                f"逼它躲开后就能顺手吃掉后面的{piece_label(p2, sq2)}"
+                                f"沿同一射线威胁后面的{piece_label(p2, sq2)}"
                             ),
                         )
                     )
@@ -319,15 +333,16 @@ def detect_fork(
     """
     mover_color = board_before.turn
     opp_color = not mover_color
-    to_sq = move.to_square
+    rook_move = castling_rook_move(board_before, move)
+    to_sq = rook_move[1] if rook_move else move.to_square
     mover_piece = board_after.piece_at(to_sq)
     if mover_piece is None or mover_piece.piece_type == chess.KING:
         return None, []
 
     # 合法反制校验：即使带将（如 Nd6+），若落子格马上能被对手合法白吃且净亏 >= 150cp（如 ...exd6），不是有效击双
     probe_self_see = see_move(board_before, move)
-    opp_cap_actor_see, _ = max_attacker_see_on_square(board_after, to_sq, opp_color)
-    if probe_self_see <= -150 and opp_cap_actor_see >= 150:
+    opp_cap_actor_see, capture_actor = best_capture_on_square(board_after, to_sq, opp_color)
+    if capture_actor is not None and opp_cap_actor_see >= 0:
         return None, []
     if probe_self_see <= -200 and not board_after.is_check():
         return None, []
@@ -340,7 +355,7 @@ def detect_fork(
 
     # 计算直接攻击格（必须遵守绝对牵制！）+ 友方同射线滑行子电池阵（X-Ray Battery）
     direct_attacks = board_after.attacks(to_sq)
-    xray_battery_targets: set[chess.Square] = set()
+    xray_battery_targets: dict[chess.Square, chess.Square] = {}
     if mover_piece.piece_type in (chess.QUEEN, chess.ROOK, chess.BISHOP):
         for df, dr in _slider_dirs(mover_piece.piece_type):
             hits = _walk_ray(board_after, to_sq, df, dr)
@@ -350,9 +365,9 @@ def detect_fork(
                     if (df, dr) in _slider_dirs(p1.piece_type):
                         # 电池阵前子也需合法指向目标（非违背牵制）
                         if is_piece_capture_pin_legal(probe_next, sq1, sq2, mover_color):
-                            xray_battery_targets.add(sq2)
+                            xray_battery_targets[sq2] = sq1
 
-    all_target_squares = set(direct_attacks) | xray_battery_targets
+    all_target_squares = set(direct_attacks) | set(xray_battery_targets)
     # tuple: (sq, piece, rank_score, verified_see_cp, is_pawn)
     targets: list[tuple[chess.Square, chess.Piece, int, Optional[int], bool]] = []
     for t_sq in all_target_squares:
@@ -372,6 +387,8 @@ def detect_fork(
                 targets.append((t_sq, t_piece, 20000, None, False))
             continue
 
+        promotion = chess.QUEEN if mover_piece.piece_type == chess.PAWN and chess.square_rank(t_sq) in (0, 7) else None
+        capture = chess.Move(to_sq, t_sq, promotion=promotion)
         if t_piece.piece_type == chess.PAWN:
             defenders = board_after.attackers(opp_color, t_sq)
             attacker_count = len(board_after.attackers(mover_color, t_sq)) + (1 if is_xray_hit else 0)
@@ -382,7 +399,7 @@ def detect_fork(
                 and attacker_count >= len(defenders)
             )
             if is_undefended:
-                verified = see_move(probe_next, chess.Move(to_sq, t_sq))
+                verified = see_move(probe_next, capture)
                 targets.append((t_sq, t_piece, 130, verified, True))
             elif is_king_weak_battery:
                 # 电池阵集火 f7 等王前弱兵：若可直接吃则计算真实 SEE，否则 see_gain_cp 留空（不拿启发式常量 160 冒充 SEE）
@@ -390,18 +407,18 @@ def detect_fork(
                     verified_opt, _ = best_capture_on_square(probe_next, t_sq, mover_color)
                     verified_val: Optional[int] = verified_opt if verified_opt > 0 else None
                 else:
-                    v_raw = see_move(probe_next, chess.Move(to_sq, t_sq))
+                    v_raw = see_move(probe_next, capture)
                     verified_val = v_raw if v_raw > 0 else None
                 targets.append((t_sq, t_piece, 160, verified_val, True))
             elif not is_xray_hit:
-                cap_see = see_move(probe_next, chess.Move(to_sq, t_sq))
+                cap_see = see_move(probe_next, capture)
                 if cap_see >= 90 and attacker_count > len(defenders):
                     targets.append((t_sq, t_piece, 110, cap_see, True))
             continue
 
         if is_xray_hit:
             continue
-        cap_see = see_move(probe_next, chess.Move(to_sq, t_sq))
+        cap_see = see_move(probe_next, capture)
         if t_val > mover_val or cap_see >= 150:
             targets.append((t_sq, t_piece, max(cap_see, t_val - mover_val), cap_see, False))
 
@@ -432,24 +449,28 @@ def detect_fork(
     verified_gain_cp: Optional[int] = min(verified_sees) if verified_sees else None
     salience_score = min(top_targets[0][2], top_targets[1][2])
 
+    actors = [xray_battery_targets.get(s, to_sq) for s, *_ in top_targets]
+    battery_note = "与前方滑行子组成电池，联合" if any(s != to_sq for s in actors) else ""
     fact = TacticalFact(
         motif=TacticalMotifType.FORK,
         side=side_label,
         triggered_in=triggered_in,
         actor_square=sq_name(to_sq),
-        actor_squares=[sq_name(to_sq)],
+        actor_squares=list(dict.fromkeys(map(sq_name, [to_sq, *actors]))),
+        attack_edges=[(sq_name(actor), sq_name(target[0])) for actor, target in zip(actors, top_targets)],
+        is_forced=False,
         target_squares=[sq_name(s) for s, _, _, _, _ in top_targets],
         see_gain_cp=verified_gain_cp,
         salience_score=salience_score,
         fact_summary=(
-            f"{piece_label(mover_piece, to_sq)}发动击双，同时瞄准"
-            f"{target_names[0]}与{target_names[1]}，让对手顾此失彼"
+            f"{piece_label(mover_piece, to_sq)}{battery_note}发动击双，同时瞄准"
+            f"{target_names[0]}与{target_names[1]}"
         ),
     )
     arrows = [
         CandidateArrow(
             id=f"T_FORK_{i+1}",
-            orig=sq_name(to_sq),
+            orig=sq_name(actors[i]),
             dest=sq_name(s),
             brush=ArrowBrush.THREAT_RED,
             reason=f"击双瞄准目标 {sq_name(s)}",
@@ -460,14 +481,14 @@ def detect_fork(
     return fact, arrows
 
 
-def detect_discovered_attack(
+def _discovered_attacks(
     board_before: chess.Board,
     move: chess.Move,
     board_after: chess.Board,
     *,
     side_label: Literal["mover", "opponent"],
     triggered_in: Literal["played_board", "punishment_pv", "best_pv"],
-) -> tuple[Optional[TacticalFact], list[CandidateArrow]]:
+) -> tuple[list[TacticalFact], list[CandidateArrow]]:
     """
     检测棋子移开（含吃过路兵同时腾空起点格与受害兵格）后是否揭露了己方滑行子的闪击/闪将/双将。
     双将时精确登记全部真实将军来源（board_after.checkers()），绝不硬编码 move.to_square。
@@ -504,8 +525,9 @@ def detect_discovered_attack(
                         relation="double_check",
                     )
                 )
-        return fact, arrows
+        return [fact], arrows
 
+    hits: list[tuple[TacticalFact, CandidateArrow]] = []
     sliders = (
         board_after.pieces(chess.BISHOP, mover_color)
         | board_after.pieces(chess.ROOK, mover_color)
@@ -560,7 +582,7 @@ def detect_discovered_attack(
                         f"{piece_label(slider, s_sq)}对{piece_label(t_piece, t_sq)}的闪将"
                     ),
                 )
-                return fact, [
+                hits.append((fact,
                     CandidateArrow(
                         id="T_DCHECK",
                         orig=sq_name(s_sq),
@@ -569,7 +591,8 @@ def detect_discovered_attack(
                         reason=f"{sq_name(s_sq)} 闪将敌王",
                         relation="discovered_check",
                     )
-                ]
+                ))
+                continue
 
             if t_piece.piece_type != chess.PAWN:
                 if not is_piece_capture_pin_legal(probe_next, s_sq, t_sq, mover_color):
@@ -598,7 +621,7 @@ def detect_discovered_attack(
                             f"暴露出{piece_label(slider, s_sq)}对{piece_label(t_piece, t_sq)}的直接打击"
                         ),
                     )
-                    return fact, [
+                    hits.append((fact,
                         CandidateArrow(
                             id="T_DATK",
                             orig=sq_name(s_sq),
@@ -607,9 +630,27 @@ def detect_discovered_attack(
                             reason=f"{sq_name(s_sq)} 闪击 {sq_name(t_sq)}",
                             relation="discovered_attack",
                         )
-                    ]
+                    ))
 
-    return None, []
+    hits.sort(key=lambda hit: hit[0].motif != TacticalMotifType.DISCOVERED_CHECK)
+    return [fact for fact, _ in hits], [arrow for _, arrow in hits]
+
+
+def detect_discovered_attack(
+    board_before: chess.Board,
+    move: chess.Move,
+    board_after: chess.Board,
+    *,
+    side_label: Literal["mover", "opponent"],
+    triggered_in: Literal["played_board", "punishment_pv", "best_pv"],
+) -> tuple[Optional[TacticalFact], list[CandidateArrow]]:
+    facts, arrows = _discovered_attacks(
+        board_before, move, board_after, side_label=side_label, triggered_in=triggered_in
+    )
+    if not facts:
+        return None, []
+    first = facts[0]
+    return first, [a for a in arrows if a.orig in first.actor_squares and a.dest in first.target_squares]
 
 
 def detect_hanging_pieces(
@@ -704,7 +745,7 @@ def detect_hanging_pieces(
             CandidateArrow(
                 id=f"T_HANG_{sq_name(sq)}",
                 orig=sq_name(att_sq),
-                dest=sq_name(sq),
+                dest=sq_name(chosen_mv.to_square),
                 brush=ArrowBrush.THREAT_RED,
                 reason=arrow_reason,
                 relation="hanging_piece",
@@ -767,10 +808,7 @@ def detect_back_rank_weakness(
                 if b_chk.is_checkmate():
                     back_rank_exploited = True
                     break
-                # 剔除自损送子底线将军（如 ...Qe1+ 被 Rxe1 白吃，SEE = -900）
-                if see_move(board, mv) >= 0:
-                    back_rank_exploited = True
-                    break
+
 
     if not back_rank_exploited and post_pv_uci:
         probe = board.copy(stack=False)
@@ -783,7 +821,7 @@ def detect_back_rank_weakness(
                 break
             mover_p = probe.piece_at(mv.from_square)
             gives_chk = probe.gives_check(mv)
-            mv_see = see_move(probe, mv) if gives_chk else 0
+
             probe.push(mv)
             if (
                 mover_p is not None
@@ -791,7 +829,7 @@ def detect_back_rank_weakness(
                 and mover_p.piece_type in (chess.ROOK, chess.QUEEN)
                 and chess.square_rank(mv.to_square) == back_rank
                 and gives_chk
-                and (probe.is_checkmate() or mv_see >= 0)
+                and probe.is_checkmate()
             ):
                 back_rank_exploited = True
                 break
@@ -901,12 +939,11 @@ def detect_move_tactics(
         arrows.extend(fork_arrows)
 
     # 2. 闪击 / 闪将 / 双将
-    disc_fact, disc_arrows = detect_discovered_attack(
+    disc_facts, disc_arrows = _discovered_attacks(
         board_before, move, board_after, side_label=side_label, triggered_in=triggered_in
     )
-    if disc_fact:
-        facts.append(disc_fact)
-        arrows.extend(disc_arrows)
+    facts.extend(disc_facts)
+    arrows.extend(disc_arrows)
 
     # 3. 牵制与串击（比对 board_before，既捕捉新形成的闪牵制与受钉兵，又抑制历史旧牵制）
     pin_facts, pin_arrows = detect_pins_and_skewers(

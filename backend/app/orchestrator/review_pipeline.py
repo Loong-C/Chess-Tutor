@@ -116,6 +116,8 @@ def parse_pgn_mainline(
     if game is None:
         raise ValueError("无法解析该 PGN 格式，请检查棋谱是否完整")
 
+    if game.errors:
+        raise ValueError("PGN 包含无法合法回放的着法")
     board = game.board()
     validate_chess_board(board, "起始盘面 FEN")
     moves = list(game.mainline_moves())
@@ -128,6 +130,8 @@ def parse_pgn_mainline(
     boards: list[chess.Board] = [board.copy(stack=True)]
     sans: list[str] = []
     for mv in moves:
+        if board.is_game_over(claim_draw=False):
+            raise ValueError("PGN 在自动终局后仍有着法")
         if not bool(mv) or mv == chess.Move.null() or not board.is_legal(mv):
             raise ValueError(f"棋谱包含非法着法：{mv.uci()}")
         sans.append(board.san(mv))

@@ -369,6 +369,14 @@ class TestP0CriticalAudits:
         b5d = chess.Board("4r3/8/3k4/8/2B1P3/8/8/4K3 w - - 0 1")
         assert see_move(b5d, chess.Move.from_uci("c4d5")) == 0
 
+        # 6) 复杂中局 6v6 中心张力盘面 Alpha-Beta SEE 剪枝：结果精确且耗时极低
+        import time
+
+        b6 = chess.Board("3q2k1/1b1r1ppp/2p1pn2/3p4/2P1P3/1BN5/3R1PPP/3Q2K1 w - - 0 1")
+        t0 = time.perf_counter()
+        assert see_move(b6, chess.Move.from_uci("c4d5")) == 0
+        assert (time.perf_counter() - t0) < 0.05
+
     def test_06_check_tempo_not_fabricated_as_interposition_defense(self) -> None:
         b = chess.Board("7k/8/8/4N3/8/8/r2Q4/4K3 w - - 0 1")
         mv = b.parse_san("Nf7+")

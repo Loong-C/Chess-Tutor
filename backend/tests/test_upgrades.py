@@ -55,7 +55,8 @@ class TestVisualSyncAndPolarity:
         assert {"b7", "f7"}.issubset(targets)
         arrow_edges = {(a.orig, a.dest) for a in arrows}
         assert ("b3", "b7") in arrow_edges
-        assert ("b3", "f7") in arrow_edges
+        assert ("c4", "f7") in arrow_edges
+        assert ("b3", "f7") not in arrow_edges
 
     def test_fried_liver_nxd5_multi_ply_sacrifice_and_polarity_separation(self) -> None:
         # 1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. Ng5 d5 5. exd5 (Black plays 5...Nxd5??)

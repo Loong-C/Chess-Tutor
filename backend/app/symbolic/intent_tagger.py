@@ -21,6 +21,7 @@ from app.symbolic.board_diff import (
     PIECE_VALUES,
     PIECE_ZH,
     SIDE_ZH,
+    best_capture_on_square,
     castling_rook_move,
     is_piece_capture_pin_legal,
     max_attacker_see_on_square,
@@ -231,7 +232,7 @@ def _detect_castling_and_connect_rooks(
                 intent=MoveIntentType.CASTLING_SAFETY,
                 salience=0.86 if check_note else 0.84,
                 key_squares=key_sqs,
-                fact_summary=f"{SIDE_ZH[color]}完成{side_str}，将王转入安全堡垒并激活边车参与战斗{check_note}",
+                fact_summary=f"{SIDE_ZH[color]}完成{side_str}，将王移向侧翼并激活边车{check_note}",
             )
         )
         arrows.append(
@@ -318,19 +319,19 @@ def _detect_defend_or_evade(
     see_before_self, att_sq = max_attacker_see_on_square(
         board_before, from_sq, opp, ignore_unrelated_check=True
     )
-    if see_before_self >= 90:
+    if see_before_self >= 90 and att_sq is not None:
         see_after_self, _ = max_attacker_see_on_square(
             board_after, to_sq, opp, ignore_unrelated_check=True
         )
         if see_after_self <= 0:
-            att_piece = board_before.piece_at(att_sq) if att_sq is not None else None
+            att_piece = board_before.piece_at(att_sq)
             intents.append(
                 IntentFact(
                     intent=MoveIntentType.DEFEND_THREATENED,
                     salience=0.86,
-                    key_squares=[sq_name(from_sq), sq_name(to_sq)],
+                    key_squares=[sq_name(from_sq), sq_name(to_sq), sq_name(att_sq)],
                     fact_summary=(
-                        f"及时将受{piece_label(att_piece, att_sq) if att_sq is not None else '敌子'}威胁的"
+                        f"及时将受{piece_label(att_piece, att_sq)}威胁的"
                         f"{PIECE_ZH[moved_before.piece_type]}从 {sq_name(from_sq)} 撤至安全的 {sq_name(to_sq)}"
                     ),
                 )
@@ -363,10 +364,10 @@ def _detect_defend_or_evade(
             board_after, sq, opp, ignore_unrelated_check=True
         )
         geom_resolved = (see_a_geom < see_b - 50 and see_a_geom <= 50)
-        directly_defends = sq in board_after.attacks(to_sq)
+        directly_defends = is_piece_capture_pin_legal(board_after, to_sq, sq, color)
 
         # 机制 1：吃掉原本进攻 sq 的敌子（含吃过路兵）
-        if cap_sq == att_sq_b:
+        if cap_sq == att_sq_b and geom_resolved:
             if directly_defends:
                 summary = f"反吃消除位于 {sq_name(att_sq_b)} 的进攻子，同时直接保护了{piece_label(piece, sq)}"
                 arrow_orig, arrow_dest = sq_name(to_sq), sq_name(sq)
@@ -433,7 +434,7 @@ def _detect_defend_or_evade(
                 IntentFact(
                     intent=MoveIntentType.DEFEND_THREATENED,
                     salience=0.85,
-                    key_squares=[sq_name(to_sq), sq_name(sq)],
+                    key_squares=[sq_name(to_sq), sq_name(sq), sq_name(att_sq_b)],
                     fact_summary=(
                         f"{piece_label(moved_after, to_sq)}落位后新增保护，看住了{piece_label(piece, sq)}"
                         f"（化解了 {sq_name(att_sq_b)} 的威胁）"
@@ -453,7 +454,7 @@ def _detect_defend_or_evade(
             break
 
         # 机制 4：带将抢先手（未吃进攻子、未垫线、未直接保护，只是先将军逼对手应将争取一拍）
-        if board_after.is_check() and not geom_resolved:
+        if board_after.is_check() and not geom_resolved and best_capture_on_square(board_after, sq, opp)[0] <= 50:
             opp_king = board_after.king(opp)
             checkers = sorted(list(board_after.checkers()))
             chk_orig = sq_name(checkers[0]) if checkers else sq_name(to_sq)
@@ -461,7 +462,7 @@ def _detect_defend_or_evade(
                 IntentFact(
                     intent=MoveIntentType.DEFEND_THREATENED,
                     salience=0.76,
-                    key_squares=[sq_name(from_sq), sq_name(to_sq), sq_name(sq)],
+                    key_squares=[sq_name(from_sq), sq_name(to_sq), sq_name(sq), sq_name(att_sq_b)],
                     fact_summary=(
                         f"带将抢到一拍先手（逼对手优先应将，暂时延缓 {sq_name(att_sq_b)} 对{piece_label(piece, sq)}的攻击）"
                     ),
@@ -507,12 +508,14 @@ def _detect_open_file_and_long_diagonal(
             and r_after == seventh_rank
             and chess.square_rank(move.from_square) != seventh_rank
         ):
+            pawn_targets = board_after.attacks(to_sq) & board_after.pieces(chess.PAWN, opp) & chess.BB_RANKS[seventh_rank]
+            target_note = "，横向攻击 " + "、".join(map(sq_name, pawn_targets)) + " 兵" if pawn_targets else ""
             intents.append(
                 IntentFact(
                     intent=MoveIntentType.SEIZE_OPEN_FILE,
                     salience=0.84,
-                    key_squares=[sq_name(to_sq)],
-                    fact_summary=f"{piece_label(piece, to_sq)}强行侵入敌阵七横线，压制对手底线并瞄准横向弱兵",
+                    key_squares=[sq_name(to_sq), *map(sq_name, pawn_targets)],
+                    fact_summary=f"{piece_label(piece, to_sq)}侵入敌阵七横线{target_note}",
                 )
             )
             arrows.append(
@@ -597,7 +600,7 @@ def _detect_open_file_and_long_diagonal(
                             dest=sq_name(to_sq),
                             brush=ArrowBrush.INTENT_BLUE,
                             reason=f"调至开放的 {file_letter} 线",
-                            relation="open_file",
+                            relation="open_file_entry",
                         )
                     )
             elif not my_pawns_on_file and opp_pawns_on_file:
@@ -648,7 +651,7 @@ def _detect_open_file_and_long_diagonal(
                             dest=sq_name(to_sq),
                             brush=ArrowBrush.INTENT_BLUE,
                             reason=f"调至半开放 {file_letter} 线",
-                            relation="semi_open_file",
+                            relation="semi_open_file_entry",
                         )
                     )
 
@@ -884,6 +887,7 @@ def _detect_outpost(
         return [], []
 
     defending_pawns = board_after.attackers(color, to_sq) & board_after.pieces(chess.PAWN, color)
+    defending_pawns = [s for s in defending_pawns if is_piece_capture_pin_legal(board_after, s, to_sq, color)]
     if not defending_pawns:
         return [], []
 
@@ -1087,7 +1091,7 @@ def _detect_development_and_center(
                     continue
                 if board_after.piece_at(src_sq) != chess.Piece(chess.PAWN, color):
                     continue
-                if chess.Move(src_sq, c_sq) in probe_self.legal_moves:
+                if is_piece_capture_pin_legal(board_after, to_sq, c_sq, color) and chess.Move(src_sq, c_sq) in probe_self.legal_moves:
                     legal_source = src_sq
                     break
 
@@ -1249,7 +1253,7 @@ def _detect_endgame_intents(
                     if m0 in probe.legal_moves:
                         probe.push(m0)
                         if m1 in probe.legal_moves and m1.from_square == to_sq and m1.promotion:
-                            pv_promotes_first = True
+                            pv_promotes_first = not m0.promotion
                             pv_promo_with_check = probe.gives_check(m1)
                 except ValueError:
                     pass
@@ -1262,7 +1266,7 @@ def _detect_endgame_intents(
                     else "，在通路兵升变赛跑中抢占先机"
                 )
             elif pv_promo_with_check:
-                race_note = "，下一步即将升变并带将"
+                race_note = "，主变中随后升变并带将"
             elif opp_passed:
                 race_note = "，加速参与双方通路兵赛跑"
 
@@ -1302,7 +1306,8 @@ def _detect_endgame_intents(
 
     # 2. 残局王抢占己方兵的关键格 / 积极中心化
     if piece.piece_type == chess.KING and phase == GamePhase.ENDGAME and not board_before.is_castling(move):
-        my_pawns = list(board_after.pieces(chess.PAWN, color))
+        bare_pawn_ending = not (board_after.occupied & ~(board_after.kings | board_after.pawns))
+        my_pawns = list(board_after.pieces(chess.PAWN, color)) if bare_pawn_ending else []
         for psq in my_pawns:
             key_sqs = _pawn_key_squares(psq, color)
             if to_sq in key_sqs and from_sq not in key_sqs:
@@ -1313,7 +1318,7 @@ def _detect_endgame_intents(
                         key_squares=[sq_name(from_sq), sq_name(to_sq), sq_name(psq)],
                         fact_summary=(
                             f"残局激活国王抵达 {sq_name(psq)} 兵的关键格 {sq_name(to_sq)}，"
-                            f"为护送己兵推进升变掌握决定性主动"
+                            f"支援该兵向升变格推进"
                         ),
                     )
                 )
@@ -1375,11 +1380,15 @@ def _detect_exchange_or_maneuver(
         cap_sq = move_captured_square(board_before, move)
         captured = board_before.piece_at(cap_sq) if cap_sq is not None else None
         if captured is not None and cap_sq is not None:
+            can_recapture = any(board_after.generate_legal_captures(to_mask=chess.BB_SQUARES[to_sq]))
             if board_before.is_en_passant(move):
                 summary = (
                     f"走 {board_before.san(move)} 吃过路兵移除对手位于 {sq_name(cap_sq)} 的兵，改变中心与兵形结构"
                 )
                 reason = f"吃过路兵移除 {sq_name(cap_sq)} 敌兵"
+            elif not can_recapture:
+                summary = f"{piece_label(moved_before, move.from_square)}吃掉{piece_label(captured, cap_sq)}，对手无法立即回吃"
+                reason = f"吃掉 {sq_name(cap_sq)} 的敌子"
             else:
                 summary = (
                     f"以 {PIECE_ZH[moved_before.piece_type]} 兑掉对手位于 {sq_name(cap_sq)} 的"
@@ -1388,7 +1397,7 @@ def _detect_exchange_or_maneuver(
                 reason = f"在 {sq_name(cap_sq)} 发起兑子"
             intents.append(
                 IntentFact(
-                    intent=MoveIntentType.FAVORABLE_EXCHANGE,
+                    intent=MoveIntentType.FAVORABLE_EXCHANGE if can_recapture else MoveIntentType.CAPTURE,
                     salience=0.64,
                     key_squares=[sq_name(move.from_square), sq_name(to_sq), sq_name(cap_sq)],
                     fact_summary=summary,
@@ -1401,7 +1410,7 @@ def _detect_exchange_or_maneuver(
                     dest=sq_name(to_sq),
                     brush=ArrowBrush.INTENT_BLUE,
                     reason=reason,
-                    relation="exchange",
+                    relation="exchange" if can_recapture else "capture",
                 )
             )
             return intents, arrows
@@ -1409,8 +1418,13 @@ def _detect_exchange_or_maneuver(
     # 2. 基于引擎后续 PV 预测两步调子路径（排除即将升变的兵，避免把冲兵升变讲成“调子中转”）
     if len(post_pv_uci) >= 2 and piece_after.piece_type != chess.PAWN:
         try:
+            reply = chess.Move.from_uci(post_pv_uci[0])
             next_self_move = chess.Move.from_uci(post_pv_uci[1])
-            if next_self_move.from_square == to_sq and next_self_move.to_square != move.from_square:
+            future = board_after.copy(stack=False)
+            if future.is_legal(reply):
+                future.push(reply)
+            if (future.turn == board_before.turn and not future.is_game_over() and future.is_legal(next_self_move)
+                    and next_self_move.from_square == to_sq and next_self_move.to_square != move.from_square):
                 dest2 = next_self_move.to_square
                 intents.append(
                     IntentFact(
@@ -1419,7 +1433,7 @@ def _detect_exchange_or_maneuver(
                         key_squares=[sq_name(move.from_square), sq_name(to_sq), sq_name(dest2)],
                         fact_summary=(
                             f"将{PIECE_ZH[moved_before.piece_type]}从 {sq_name(move.from_square)} 调往 {sq_name(to_sq)} 中转，"
-                            f"为下一步跃向更活跃的 {sq_name(dest2)} 格铺路"
+                            f"主变中下一次走到 {sq_name(dest2)} 格"
                         ),
                     )
                 )
@@ -1441,6 +1455,7 @@ def _detect_exchange_or_maneuver(
                         brush=ArrowBrush.INTENT_BLUE,
                         reason=f"计划下一步转进 {sq_name(dest2)}",
                         relation="maneuver_plan",
+                        ply_offset=1,
                     )
                 )
                 return intents, arrows

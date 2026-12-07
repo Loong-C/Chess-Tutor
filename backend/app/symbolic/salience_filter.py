@@ -13,6 +13,8 @@ from app.schemas.move_fact import (
 
 def _tactic_priority(tac: TacticalFact, *, is_error_move: bool) -> int:
     """按终局/强制杀 > 决定性失子/高危战术 > 其他战术 > 表面意图排序。"""
+    if tac.motif == TacticalMotifType.DRAW:
+        return 1000
     is_opp_side = tac.side == "opponent" or tac.triggered_in == "punishment_pv"
     motif_weight = {
         TacticalMotifType.MATE_THREAT: 100,

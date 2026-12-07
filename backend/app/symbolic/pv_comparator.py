@@ -49,17 +49,19 @@ def winner_to_str(winner: Optional[chess.Color]) -> Literal["white", "black", "d
     return "draw"
 
 
-def _rollout_pv(
+def rollout_pv(
     start_board: chess.Board,
     pv_uci: list[str],
     max_plies: int = 10,
 ) -> tuple[list[str], list[str], list[chess.Board]]:
     """逐步推演主变，返回 (moves_uci, moves_san, boards[0..k])。"""
-    b = start_board.copy(stack=False)
+    b = start_board.copy(stack=True)
     valid_uci: list[str] = []
     valid_san: list[str] = []
-    boards: list[chess.Board] = [b.copy(stack=False)]
+    boards: list[chess.Board] = [b.copy(stack=True)]
     for uci_str in pv_uci[:max_plies]:
+        if b.is_game_over(claim_draw=False):
+            break
         try:
             mv = chess.Move.from_uci(uci_str)
         except ValueError:
@@ -69,7 +71,7 @@ def _rollout_pv(
         valid_san.append(b.san(mv))
         valid_uci.append(uci_str)
         b.push(mv)
-        boards.append(b.copy(stack=False))
+        boards.append(b.copy(stack=True))
     return valid_uci, valid_san, boards
 
 
@@ -94,11 +96,10 @@ def _find_settlement_index(
 
     # 判断最终截面是否仍停在未完成的明显反吃上
     is_settled = True
-    if settle_idx > 0 and settle_idx == len(all_uci):
-        prev_board = all_boards[settle_idx - 1]
+    if settle_idx > 0:
         last_mv = chess.Move.from_uci(all_uci[settle_idx - 1])
         end_board = all_boards[settle_idx]
-        if prev_board.is_capture(last_mv) and not end_board.is_game_over(claim_draw=False):
+        if not end_board.is_game_over(claim_draw=False):
             recap_see, _ = best_capture_on_square(end_board, last_mv.to_square, end_board.turn)
             if recap_see >= 150:
                 is_settled = False
@@ -138,6 +139,7 @@ def _analyze_king_exposure_along_pv(
 
     mask = _king_castling_mask(victim_color)
     completed_castling = False
+    evaded_with_king = False
     forced_lost_castling = False
     opp_checks_count = 0
 
@@ -145,6 +147,8 @@ def _analyze_king_exposure_along_pv(
         b_cur = boards[idx]
         b_nxt = boards[idx + 1]
         mv = chess.Move.from_uci(uci_str)
+        if b_cur.turn == victim_color and b_cur.is_check() and mv.from_square == b_cur.king(victim_color):
+            evaded_with_king = True
         if b_cur.turn == victim_color and b_cur.is_castling(mv):
             completed_castling = True
         if b_cur.turn == opp_color and b_nxt.is_check():
@@ -152,7 +156,7 @@ def _analyze_king_exposure_along_pv(
 
         had_before = bool(b_cur.castling_rights & mask)
         has_after = bool(b_nxt.castling_rights & mask)
-        if had_before and not has_after and not (b_cur.turn == victim_color and b_cur.is_castling(mv)):
+        if had_before and not has_after and (b_cur.turn == opp_color or b_cur.is_check()):
             forced_lost_castling = True
 
     # 对手必须有非王攻击棋子才可能构成真实攻王威胁
@@ -167,6 +171,7 @@ def _analyze_king_exposure_along_pv(
     dragged_out = (
         chess.square_rank(king_start) == back_rank
         and chess.square_rank(king_end) != back_rank
+        and evaded_with_king
         and not completed_castling
     )
     deep_exposed = chess.square_rank(king_end) in (2, 3, 4, 5)
@@ -174,7 +179,7 @@ def _analyze_king_exposure_along_pv(
     if dragged_out and (forced_lost_castling or deep_exposed):
         return (
             True,
-            f"把{SIDE_ZH[victim_color]}的王强行拖到暴露的 {sq_name(king_end)} 格并失去王车易位权",
+            f"{SIDE_ZH[victim_color]}的王在应将后移到 {sq_name(king_end)}" + (" 并失去易位权" if forced_lost_castling else ""),
             forced_lost_castling,
             opp_checks_count,
         )
@@ -255,9 +260,9 @@ def compare_critical_branches(
 
     # 1. 实战后续主变（错误步 -> 惩罚分支；正向步 -> 后续收益/演变主变）
     if post_pv_uci:
-        all_p_uci, all_p_san, all_p_boards = _rollout_pv(board_after, post_pv_uci, max_plies=10)
+        all_p_uci, all_p_san, all_p_boards = rollout_pv(board_after, post_pv_uci, max_plies=10)
         if all_p_uci:
-            display_len = min(len(all_p_uci), 5)
+            display_len = len(all_p_uci) if all_p_boards[-1].is_game_over() else min(len(all_p_uci), 5)
             p_uci = all_p_uci[:display_len]
             p_san = all_p_san[:display_len]
             p_boards = all_p_boards[: display_len + 1]
@@ -270,7 +275,7 @@ def compare_critical_branches(
             mat_diff_anchor = mat_after_settle - after_material
 
             # 终局结果严格以真实棋盘 outcome() 为准（优先检查展示末端，再查结算末端）
-            end_outcome = p_end.outcome(claim_draw=False) or settle_board.outcome(claim_draw=False)
+            end_outcome = p_end.outcome(claim_draw=False)
             played_branch_outcome = end_outcome
             if end_outcome is not None and end_outcome.termination == chess.Termination.CHECKMATE:
                 played_branch_mate_plies = len(p_uci) if p_end.is_checkmate() else settle_idx
@@ -353,11 +358,11 @@ def compare_critical_branches(
                     end_king = p_end.king(mover_color)
                     extra_tactics.append(
                         TacticalFact(
-                            motif=TacticalMotifType.MATE_THREAT,
+                            motif=TacticalMotifType.KING_EXPOSURE,
                             side="opponent",
                             triggered_in="punishment_pv",
                             target_squares=[sq_name(end_king)] if end_king is not None else [],
-                            fact_summary=f"惩罚变化中，对手强行{king_note}，随后连续借子力配合发起猛烈攻王",
+                            fact_summary=f"惩罚变化中，{king_note}",
                         )
                     )
 
@@ -368,7 +373,7 @@ def compare_critical_branches(
                 elif mat_diff_total <= -150 and is_settled:
                     outcome_text = f"{SIDE_ZH[mover_color]}将在后续净亏约 {abs(mat_diff_total) / 100:.1f} 个兵当量的子力"
                 elif mat_diff_total <= -150 and not is_settled:
-                    outcome_text = f"局部交换尚未完全落定，但{SIDE_ZH[mover_color]}局面已明显处于下风"
+                    outcome_text = "主变截断时仍有回吃，子力交换尚未落定"
                 elif mat_diff_total > 0 and _has_king_attack_compensation(
                     settle_board,
                     mover_color,
@@ -377,13 +382,12 @@ def compare_critical_branches(
                 ):
                     expose_clause = f"（{king_note}）" if king_note else "（借强力先手直指国王与弱点）"
                     outcome_text = (
-                        f"对手甚至不惜弃子强攻{expose_clause}，虽然{SIDE_ZH[mover_color]}账面暂时多子，"
-                        f"但国王极度危险、局面已明显吃亏"
+                        f"这段变化中{SIDE_ZH[mover_color]}的账面子力有所增加，对手仍有攻王机会{expose_clause}"
                     )
                 elif king_exposed:
-                    outcome_text = f"对手可{king_note}，{SIDE_ZH[mover_color]}陷入被动挨打"
+                    outcome_text = king_note
                 else:
-                    outcome_text = f"对手借连贯反击抢占主动，{SIDE_ZH[mover_color]}防守将非常吃力"
+                    outcome_text = f"对手的首选应对是 {p_san[0]}"
             else:
                 # 正向/稳健步的后续主变：同样严格根据 outcome.winner 判胜负（绝不把被对手将死写成将死对手！）
                 if end_outcome is not None:
@@ -393,7 +397,7 @@ def compare_critical_branches(
                 elif mat_diff_total >= 150 and is_settled:
                     outcome_text = f"{SIDE_ZH[mover_color]}将在后续净赚约 {mat_diff_total / 100:.1f} 个兵当量的子力优势"
                 elif mat_diff_total <= -150 and is_settled:
-                    outcome_text = f"{SIDE_ZH[mover_color]}仍面临子力劣势，需要顽强防守"
+                    outcome_text = f"这段变化中{SIDE_ZH[mover_color]}的净子力减少约 {abs(mat_diff_total) / 100:.1f} 个兵当量"
                 else:
                     outcome_text = f"{SIDE_ZH[mover_color]}保持着清晰的行棋节奏与应对计划"
 
@@ -416,9 +420,9 @@ def compare_critical_branches(
 
     # 2. 最佳替代走法主变（仅当实战未走引擎首选时构建 best_line，anchor="before_move"）
     if pre_pv_uci and pre_pv_uci[0] != played_move.uci():
-        all_b_uci, all_b_san, all_b_boards = _rollout_pv(board_before, pre_pv_uci, max_plies=10)
+        all_b_uci, all_b_san, all_b_boards = rollout_pv(board_before, pre_pv_uci, max_plies=10)
         if all_b_uci:
-            b_display_len = min(len(all_b_uci), 5)
+            b_display_len = len(all_b_uci) if all_b_boards[-1].is_game_over() else min(len(all_b_uci), 5)
             b_uci = all_b_uci[:b_display_len]
             b_san = all_b_san[:b_display_len]
             b_boards = all_b_boards[: b_display_len + 1]
@@ -454,7 +458,7 @@ def compare_critical_branches(
                 )
             )
 
-            b_outcome = b_end.outcome(claim_draw=False) or b_settle_board.outcome(claim_draw=False)
+            b_outcome = b_end.outcome(claim_draw=False)
             b_end_term: Optional[str] = None
             b_end_winner: Optional[Literal["white", "black", "draw"]] = None
             if b_outcome is not None:
@@ -487,7 +491,7 @@ def compare_critical_branches(
                     best_summary = f"退回一步改走 {b_san[0]}（参考续着 {' '.join(b_san)}）可引导至{zh}"
             else:
                 best_summary = (
-                    f"退回一步改走 {b_san[0]}（参考续着 {' '.join(b_san)}）可以稳住局面、化解威胁"
+                    f"退回一步改走 {b_san[0]}（参考续着 {' '.join(b_san)}）是走前引擎首选"
                 )
 
             branches.append(

@@ -38,6 +38,8 @@ class TacticalMotifType(str, Enum):
     DISCOVERED_CHECK = "discovered_check"       # 闪将
     DOUBLE_CHECK = "double_check"               # 双将
     HANGING_PIECE = "hanging_piece"             # 无保护悬子 / 送吃
+    DRAW = "draw"
+    KING_EXPOSURE = "king_exposure"
     MATE_THREAT = "mate_threat"                 # 杀棋威胁 / 强行杀棋
     BACK_RANK_WEAKNESS = "back_rank_weakness"   # 底线杀弱点
     OVERLOADED_DEFENDER = "overloaded_defender" # 过载保护子
@@ -56,6 +58,7 @@ class MoveIntentType(str, Enum):
     PROPHYLAXIS_RESTRICT = "prophylaxis_restrict"       # 预防性封锁对手跳点/牵制格
     OUTPOST_OCCUPATION = "outpost_occupation"           # 进驻前哨格
     PAWN_BREAK_OR_SPACE = "pawn_break_or_space"         # 冲兵破阵 / 推进兵链挤压空间
+    CAPTURE = "capture"
     FAVORABLE_EXCHANGE = "favorable_exchange"           # 兑子简化 / 消除对手强子
     MANEUVER_REPOSITION = "maneuver_reposition"         # 调子改善位置（结合后续 PV 路线）
     CHECK_EVASION = "check_evasion"                     # 应将（逃王/吃将军子/垫子）
@@ -91,6 +94,7 @@ class TacticalFact(BaseModel):
     actor_squares: list[str] = Field(default_factory=list)
     target_squares: list[str] = Field(default_factory=list)
     ray_squares: list[str] = Field(default_factory=list)
+    attack_edges: list[tuple[str, str]] = Field(default_factory=list, description="直接攻击的起点与目标格")
     see_gain_cp: Optional[int] = Field(None, description="可复核的静态交换评估净得失（厘兵）")
     salience_score: Optional[int] = Field(None, description="战术显著度排序分（不与 SEE 混用）")
     is_forced: bool = True

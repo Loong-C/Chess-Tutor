@@ -112,8 +112,6 @@ def build_fallback_commentary(fact: MoveFact, *, degraded: bool = True) -> MoveC
 
         headline = "".join(parts)
         arrows = _to_board_arrows(fact, limit=2, anchor="after_move")
-        if not arrows:
-            arrows = _to_board_arrows(fact, limit=2, anchor=None)
         highlights: list[SquareHighlight] = []
         if fact.intents and fact.intents[0].key_squares:
             highlights.append(SquareHighlight(square=fact.intents[0].key_squares[0], role="keySq"))

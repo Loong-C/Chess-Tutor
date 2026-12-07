@@ -21,6 +21,8 @@ export interface OpeningInfo {
 }
 
 export interface CandidateArrow {
+  anchor?: "after_move" | "before_move";
+  ply_offset?: number;
   id: string;
   orig: string;
   dest: string;
@@ -85,6 +87,7 @@ export interface MoveFact {
   variations: VariationBranch[];
   candidate_arrows: CandidateArrow[];
   referenced_squares: string[];
+  termination_after?: string | null;
   skill_tags: string[];
 }
 
@@ -191,6 +194,7 @@ export type VerdictType = 'good' | 'playable' | 'inaccuracy' | 'mistake' | 'blun
 
 export interface PositionAskRequest {
   base_fen: string;
+  position_history?: { start_fen: string; moves_san: string[] };
   before_move_fen?: string | null;
   last_move_san?: string | null;
   last_commentary_headline?: string | null;
@@ -214,6 +218,9 @@ export interface PositionAskResponse {
   answer: string;
   analyzed_move_san?: string | null;
   verdict?: VerdictType | null;
+  verdict_mover?: "white" | "black" | null;
+  evaluated_sequence_san?: string[];
+  step_results?: { san: string; mover: "white" | "black"; verdict: VerdictType; win_delta: number; best_move_san?: string | null }[];
   win_delta?: number | null;
   best_move_san?: string | null;
   anchor_fen: string;
