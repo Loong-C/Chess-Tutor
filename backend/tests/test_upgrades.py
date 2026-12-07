@@ -192,18 +192,23 @@ class TestVisualSyncAndPolarity:
         assert hang[0].actor_square == "e4"
 
     def test_gemini_provider_routing_and_kwargs(self) -> None:
-        spec = resolve_model_spec("gemini-flash-latest")
+        spec = resolve_model_spec("gemini-4-hydrogen")
         assert spec.provider == "gemini"
         kw = build_chat_kwargs(spec, [{"role": "user", "content": "hi"}], reasoning_effort="low")
-        assert kw["model"] == "gemini-flash-latest"
+        assert kw["model"] == "gemini-4-hydrogen"
         assert "extra_body" not in kw
         assert kw["reasoning_effort"] == "low"
+
+        neon_spec = resolve_model_spec("gemini-4-neon")
+        assert neon_spec.provider == "gemini"
 
         ds_spec = resolve_model_spec("deepseek-flash")
         ds_kw = build_chat_kwargs(ds_spec, [{"role": "user", "content": "hi"}], reasoning_effort="low")
         assert ds_kw["extra_body"] == {"thinking": {"type": "enabled"}}
 
         models = list_available_models()
+        model_ids = [m["id"] for m in models]
+        assert model_ids == ["deepseek-flash", "gemini-4-hydrogen", "gemini-4-neon"]
         assert any(m["provider"] == "gemini" for m in models)
         assert any(m["provider"] == "deepseek" for m in models)
 

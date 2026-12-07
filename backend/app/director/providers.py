@@ -32,33 +32,19 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         label_zh="DeepSeek Flash",
         description="默认高速主力模型，性价比高、开启思考模式",
     ),
-    "gemini-flash-latest": ModelSpec(
-        id="gemini-flash-latest",
+    "gemini-4-hydrogen": ModelSpec(
+        id="gemini-4-hydrogen",
         provider="gemini",
-        api_model="gemini-flash-latest",
-        label_zh="Gemini Flash (Latest)",
-        description="Google 最新高速 Flash 模型，中文流畅度与指令遵循俱佳",
+        api_model="gemini-4-hydrogen",
+        label_zh="Gemini 4 Hydrogen",
+        description="Gemini 4 高性价比主力档，中文自然度与指令遵循俱佳",
     ),
-    "gemini-pro-latest": ModelSpec(
-        id="gemini-pro-latest",
+    "gemini-4-neon": ModelSpec(
+        id="gemini-4-neon",
         provider="gemini",
-        api_model="gemini-pro-latest",
-        label_zh="Gemini Pro (Latest)",
-        description="Google 旗舰深度推理模型，复杂战术整合与反事实问答最稳健",
-    ),
-    "gemini-2.5-flash": ModelSpec(
-        id="gemini-2.5-flash",
-        provider="gemini",
-        api_model="gemini-2.5-flash",
-        label_zh="Gemini 2.5 Flash",
-        description="经典稳定高速版，适合作为基准对照模型",
-    ),
-    "gemini-2.5-pro": ModelSpec(
-        id="gemini-2.5-pro",
-        provider="gemini",
-        api_model="gemini-2.5-pro",
-        label_zh="Gemini 2.5 Pro",
-        description="经典深度推理版，适合关键转折步高精度对比实验",
+        api_model="gemini-4-neon",
+        label_zh="Gemini 4 Neon",
+        description="Gemini 4 高性能综合推理档，适合关键步分镜与深度追问对比",
     ),
 }
 
