@@ -20,14 +20,61 @@ from app.engine.win_model import EngineLine, PositionEval, cp_to_win_pct_white
 logger = logging.getLogger(__name__)
 
 
-def _evaluate_terminal(board: chess.Board) -> Optional[PositionEval]:
-    if not board.is_game_over(claim_draw=False):
+TERMINATION_NAMES: dict[chess.Termination, str] = {
+    chess.Termination.CHECKMATE: "checkmate",
+    chess.Termination.STALEMATE: "stalemate",
+    chess.Termination.INSUFFICIENT_MATERIAL: "insufficient_material",
+    chess.Termination.SEVENTYFIVE_MOVES: "seventyfive_moves",
+    chess.Termination.FIVEFOLD_REPETITION: "fivefold_repetition",
+    chess.Termination.FIFTY_MOVES: "fifty_moves",
+    chess.Termination.THREEFOLD_REPETITION: "threefold_repetition",
+}
+
+
+def validate_chess_board(board: chess.Board, label: str = "FEN") -> None:
+    """严格校验盘面符合国际象棋规则（杜绝缺王、底线兵、对方已被将等无效 FEN 进入引擎）。"""
+    status = board.status()
+    if status != chess.STATUS_VALID:
+        raise ValueError(f"规则无效的{label}（status={int(status)}，请检查双方王与棋子摆放是否合法）")
+
+
+def count_position_repetitions(board: chess.Board) -> int:
+    """基于棋盘完整着法栈统计当前局面的历史重复次数（至少为 1）。"""
+    if not board.move_stack:
+        return 1
+    target_key = board._transposition_key()
+    probe = board.copy(stack=True)
+    count = 1
+    while probe.move_stack:
+        probe.pop()
+        if probe._transposition_key() == target_key:
+            count += 1
+    return count
+
+
+def _detect_claimable_draw(board: chess.Board, *, has_history: bool) -> Optional[str]:
+    if not has_history:
+        return None
+    if board.can_claim_threefold_repetition():
+        return "threefold_repetition"
+    if board.can_claim_fifty_moves():
+        return "fifty_moves"
+    return None
+
+
+def _evaluate_terminal(board: chess.Board, *, has_history: bool = False) -> Optional[PositionEval]:
+    outcome = board.outcome(claim_draw=False)
+    if outcome is None:
         return None
 
     fen = board.fen()
-    if board.is_checkmate():
-        # board.turn 是被将死的一方，对手获胜
-        winner = "white" if board.turn == chess.BLACK else "black"
+    term_str = TERMINATION_NAMES.get(outcome.termination, outcome.termination.name.lower())
+    legal_count = board.legal_moves.count()
+    rep_count = count_position_repetitions(board) if has_history else None
+    claimable = _detect_claimable_draw(board, has_history=has_history)
+
+    if outcome.termination == chess.Termination.CHECKMATE:
+        winner = "white" if outcome.winner is True else "black"
         win_white = 100.0 if winner == "white" else 0.0
         return PositionEval(
             fen=fen,
@@ -42,9 +89,13 @@ def _evaluate_terminal(board: chess.Board) -> Optional[PositionEval]:
             ],
             is_terminal=True,
             terminal_winner=winner,
+            termination=term_str,
+            legal_moves_count=legal_count,
+            repetition_count=rep_count,
+            claimable_draw=claimable,
         )
 
-    # 逼和、子力不足、五次重复、七十五步规则等均判和
+    # 逼和、子力不足、五次重复、七十五步规则等均判和，并完整传递终局原因
     return PositionEval(
         fen=fen,
         lines=[
@@ -58,6 +109,10 @@ def _evaluate_terminal(board: chess.Board) -> Optional[PositionEval]:
         ],
         is_terminal=True,
         terminal_winner="draw",
+        termination=term_str,
+        legal_moves_count=legal_count,
+        repetition_count=rep_count,
+        claimable_draw=claimable,
     )
 
 
@@ -117,6 +172,8 @@ class StockfishPool:
         depth: int,
         multipv: int,
         movetime_ms: int,
+        *,
+        has_history: bool = False,
     ) -> PositionEval:
         legal_count = board.legal_moves.count()
         effective_multipv = max(1, min(multipv, legal_count))
@@ -139,7 +196,7 @@ class StockfishPool:
                     cp_white = white_score.score(mate_score=10000)
 
             pv_moves = info.get("pv") or []
-            pv_uci = [m.uci() for m in pv_moves[:8]]
+            pv_uci = [m.uci() for m in pv_moves[:10]]
             win_white = cp_to_win_pct_white(cp_white, mate_white)
             lines.append(
                 EngineLine(
@@ -152,18 +209,25 @@ class StockfishPool:
             )
 
         lines.sort(key=lambda x: x.multipv)
-        return PositionEval(fen=board.fen(), lines=lines)
+        return PositionEval(
+            fen=board.fen(),
+            lines=lines,
+            legal_moves_count=legal_count,
+            repetition_count=count_position_repetitions(board) if has_history else None,
+            claimable_draw=_detect_claimable_draw(board, has_history=has_history),
+        )
 
-    async def analyze_fen(
+    async def analyze_board(
         self,
-        fen: str,
+        board: chess.Board,
         *,
+        has_history: bool = False,
         depth: Optional[int] = None,
         multipv: Optional[int] = None,
         movetime_ms: Optional[int] = None,
     ) -> PositionEval:
-        board = chess.Board(fen)
-        terminal = _evaluate_terminal(board)
+        validate_chess_board(board, "盘面")
+        terminal = _evaluate_terminal(board, has_history=has_history)
         if terminal is not None:
             return terminal
 
@@ -175,10 +239,18 @@ class StockfishPool:
         use_multipv = multipv or settings.ENGINE_MULTIPV
         use_movetime = movetime_ms or settings.ENGINE_MOVETIME_MS
 
+        # 传给 Stockfish 进程前复制保留历史栈（供重复局面评估），避免并发线程竞态
+        board_copy = board.copy(stack=has_history)
         engine = await self._queue.get()
         try:
             return await asyncio.to_thread(
-                self._analyze_sync, engine, board, use_depth, use_multipv, use_movetime
+                self._analyze_sync,
+                engine,
+                board_copy,
+                use_depth,
+                use_multipv,
+                use_movetime,
+                has_history=has_history,
             )
         except (chess.engine.EngineTerminatedError, chess.engine.EngineError) as exc:
             logger.error("Stockfish worker crashed (%s), respawning...", exc)
@@ -188,10 +260,33 @@ class StockfishPool:
                 pass
             engine = await asyncio.to_thread(self._spawn_engine_sync)
             return await asyncio.to_thread(
-                self._analyze_sync, engine, board, use_depth, use_multipv, use_movetime
+                self._analyze_sync,
+                engine,
+                board_copy,
+                use_depth,
+                use_multipv,
+                use_movetime,
+                has_history=has_history,
             )
         finally:
             await self._queue.put(engine)
+
+    async def analyze_fen(
+        self,
+        fen: str,
+        *,
+        depth: Optional[int] = None,
+        multipv: Optional[int] = None,
+        movetime_ms: Optional[int] = None,
+    ) -> PositionEval:
+        board = chess.Board(fen)
+        return await self.analyze_board(
+            board,
+            has_history=False,
+            depth=depth,
+            multipv=multipv,
+            movetime_ms=movetime_ms,
+        )
 
     async def analyze_batch(
         self,
@@ -213,6 +308,30 @@ class StockfishPool:
             return ply_idx, ev
 
         results = await asyncio.gather(*[_eval_one(p, f, b) for p, f, b in items])
+        return dict(results)
+
+    async def analyze_board_batch(
+        self,
+        items: list[tuple[int, chess.Board, bool]],
+        *,
+        has_history: bool = True,
+    ) -> dict[int, PositionEval]:
+        """并发评估一批带完整走法栈的棋盘对象（保留重复局面与自动和棋历史）。"""
+        settings = get_settings()
+
+        async def _eval_one(
+            ply_idx: int, board: chess.Board, is_book: bool
+        ) -> tuple[int, PositionEval]:
+            ev = await self.analyze_board(
+                board,
+                has_history=has_history,
+                depth=settings.ENGINE_BOOK_DEPTH if is_book else settings.ENGINE_DEPTH,
+                multipv=2 if is_book else settings.ENGINE_MULTIPV,
+                movetime_ms=140 if is_book else settings.ENGINE_MOVETIME_MS,
+            )
+            return ply_idx, ev
+
+        results = await asyncio.gather(*[_eval_one(p, b, bk) for p, b, bk in items])
         return dict(results)
 
 

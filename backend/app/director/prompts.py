@@ -101,8 +101,9 @@ def compact_fact_for_llm(fact: MoveFact) -> dict:
     """
     压缩单步 MoveFact 供 LLM 阅读：
     1. 刻意剔除原始 FEN 字符串，杜绝模型自行算棋产生空间幻觉；
-    2. 对失误/漏着/不精准步，强制将事实拆分为 what_mover_hoped_for 与 why_this_move_fails，
-       从结构上彻底杜绝“把己方有利点说成失误原因”的因果倒置。
+    2. 完整传递终局状态、合法着数、重复局面与杀距变化；
+    3. 对失误/漏着/不精准步，强制将事实拆分为 what_mover_hoped_for 与 why_this_move_fails，
+       且确保 why_this_move_fails 绝不缺席（即使无单一战术，也注入惩罚支线/终局或评估落差依据）。
     """
     data: dict = {
         "ply": fact.ply,
@@ -118,6 +119,20 @@ def compact_fact_for_llm(fact: MoveFact) -> dict:
     }
     if fact.uniqueness_gap_win_pct >= 6.0:
         data["uniqueness_gap_win_pct"] = fact.uniqueness_gap_win_pct
+    if fact.termination_after:
+        data["termination_after"] = fact.termination_after
+    if fact.winner_after:
+        data["winner_after"] = fact.winner_after
+    if fact.legal_moves_count_after is not None and (
+        fact.termination_after is not None or fact.legal_moves_count_after <= 2
+    ):
+        data["legal_moves_count_after"] = fact.legal_moves_count_after
+    if fact.repetition_count_after is not None and fact.repetition_count_after >= 2:
+        data["repetition_count_after"] = fact.repetition_count_after
+    if fact.claimable_draw_after:
+        data["claimable_draw_after"] = fact.claimable_draw_after
+    if fact.mate_distance_change:
+        data["mate_distance_change"] = fact.mate_distance_change
     if fact.opening:
         data["opening"] = {
             "eco": fact.opening.eco,
@@ -152,10 +167,42 @@ def compact_fact_for_llm(fact: MoveFact) -> dict:
                         "squares": [s for s in [t.actor_square, *t.target_squares] if s],
                     }
                 )
+
+        # 保底原因注入：确保任何失误/漏着/不精准步的 why_this_move_fails 均非空
+        if not fails_because:
+            punish = next((v for v in fact.variations if v.branch_id == "punishment_line"), None)
+            if fact.termination_after:
+                fails_because.append(
+                    {
+                        "type": "terminal_outcome",
+                        "termination": fact.termination_after,
+                        "summary": f"本步直接导致对局以 {fact.termination_after} 结束，胜率损失约 {abs(fact.mover_win_delta):.1f}%",
+                    }
+                )
+            elif punish is not None:
+                fails_because.append(
+                    {
+                        "type": "punishment_branch",
+                        "moves_san": punish.moves_san[:5],
+                        "summary": punish.summary,
+                    }
+                )
+            else:
+                alt_note = (
+                    f"，错失更优选择 {fact.best_move_san}"
+                    if fact.best_move_san and fact.best_move_san != fact.san
+                    else ""
+                )
+                fails_because.append(
+                    {
+                        "type": "eval_drop",
+                        "summary": f"走后局面评估显著下滑（胜率损失约 {abs(fact.mover_win_delta):.1f}%）{alt_note}",
+                    }
+                )
+
         if hoped_for:
             data["what_mover_hoped_for"] = hoped_for
-        if fails_because:
-            data["why_this_move_fails"] = fails_because
+        data["why_this_move_fails"] = fails_because
     else:
         if fact.intents:
             data["intents"] = [
@@ -182,11 +229,19 @@ def compact_fact_for_llm(fact: MoveFact) -> dict:
                 "anchor": v.anchor,
                 "moves_san": v.moves_san,
                 "summary": v.summary,
+                **({"end_termination": v.end_termination, "end_winner": v.end_winner} if v.end_termination else {}),
             }
             for v in fact.variations
         ]
     data["candidate_arrows"] = [
-        {"orig": a.orig, "dest": a.dest, "brush": a.brush.value, "reason": a.reason}
+        {
+            "orig": a.orig,
+            "dest": a.dest,
+            "brush": a.brush.value,
+            "anchor": a.anchor,
+            "branch_id": a.branch_id,
+            "reason": a.reason,
+        }
         for a in fact.candidate_arrows
     ]
     data["referenced_squares"] = fact.referenced_squares

@@ -29,6 +29,10 @@ class PositionEval:
     lines: list[EngineLine]
     is_terminal: bool = False
     terminal_winner: Optional[Literal["white", "black", "draw"]] = None
+    termination: Optional[str] = None
+    legal_moves_count: Optional[int] = None
+    repetition_count: Optional[int] = None
+    claimable_draw: Optional[str] = None
 
     @property
     def best_line(self) -> EngineLine:
@@ -117,6 +121,39 @@ def compute_uniqueness_gap(
     return round(max(0.0, w1 - w2), 2)
 
 
+def detect_mate_distance_change(
+    mover: Literal["white", "black"],
+    eval_before: PositionEval,
+    eval_after: PositionEval,
+) -> Optional[str]:
+    """区分必杀局中的杀距变化（更慢/更快/丢杀/入杀），避免 M4->M6 被静默当作同等首选。"""
+    mover_sign = 1 if mover == "white" else -1
+    mb = eval_before.mate_white
+    ma = eval_after.mate_white
+    before_win_mate = mb is not None and (mb * mover_sign > 0)
+    after_win_mate = ma is not None and (ma * mover_sign > 0)
+    before_lose_mate = mb is not None and (mb * mover_sign < 0)
+    after_lose_mate = ma is not None and (ma * mover_sign < 0)
+
+    if eval_after.termination == "checkmate" and eval_after.terminal_winner == mover:
+        return "delivered_mate"
+    if before_win_mate and after_win_mate and mb is not None and ma is not None:
+        # 走前为 M_k，最优走一步后应变为 M_(k-1)；若仍 >= k 则说明拖慢了杀棋步数
+        if abs(ma) >= abs(mb):
+            return "slower_mate"
+        return "on_pace_mate"
+    if before_win_mate and not after_win_mate:
+        return "lost_mate"
+    if not before_lose_mate and after_lose_mate:
+        return "walked_into_mate"
+    if before_lose_mate and after_lose_mate and mb is not None and ma is not None:
+        if abs(ma) > abs(mb):
+            return "prolonged_defense"
+        if abs(ma) < abs(mb):
+            return "faster_loss"
+    return None
+
+
 def classify_move(
     *,
     ply: int,
@@ -137,24 +174,11 @@ def classify_move(
 
     win_before_mover = white_to_mover_win(eval_before.win_pct_white, mover)
     win_after_mover = white_to_mover_win(eval_after.win_pct_white, mover)
-    uniqueness_gap = compute_uniqueness_gap(eval_before, mover)
+    raw_uniqueness_gap = compute_uniqueness_gap(eval_before, mover)
+    # 稀缺度严格归属走前首选着法：非首选着绝不借用 PV1 的稀缺度去领 GREAT/BRILLIANT
+    uniqueness_gap = raw_uniqueness_gap if is_top_choice else 0.0
 
-    # 引擎地平线一致性修正：若走出引擎首选 PV1[0]，绝不因多看深 1 层而判为亏损
-    if is_top_choice:
-        mover_win_delta = 0.0
-    else:
-        mover_win_delta = round(win_after_mover - win_before_mover, 2)
-        # 实战中非首选着法若反而因地平线效应评得比走前略高，归零避免伪正亏损
-        if mover_win_delta > 0.0:
-            mover_win_delta = 0.0
-
-    win_loss = max(0.0, -mover_win_delta)
-
-    # 1. 开局理论步（且未出现离谱亏损）
-    if opening is not None and ply <= 24 and win_loss < 5.0:
-        return MoveCategory.BOOK, CommentaryTier.CONCISE, mover_win_delta, uniqueness_gap
-
-    # 2. 检查是否错失简单强行杀棋或直接送入对手强行杀棋
+    # 检查是否错失简单强行杀棋或直接送入对手强行杀棋
     mate_before = eval_before.mate_white
     mate_after = eval_after.mate_white
     mover_sign = 1 if mover == "white" else -1
@@ -169,10 +193,28 @@ def classify_move(
         and (mate_before * mover_sign > 0)
         and abs(mate_before) <= 4
         and not (mate_after is not None and (mate_after * mover_sign > 0))
+        and not (eval_after.termination == "checkmate" and eval_after.terminal_winner == mover)
         and win_after_mover < 75.0
     )
 
-    # 3. 漏着 / 失误 / 不精准
+    # 引擎地平线一致性修正：
+    # - 常规情况下，若走出引擎首选 PV1[0]，不因多看深 1 层微小波动而判为亏损；
+    # - 但若出现严重地平线冲突（走前浅搜误把送杀步当 PV1，走后发现直接被强制杀棋），
+    #   绝不把 mover_win_delta 强行归零，保留真实胜率跌落！
+    if is_top_choice and not walked_into_mate and not missed_forced_mate:
+        mover_win_delta = 0.0
+    else:
+        mover_win_delta = round(win_after_mover - win_before_mover, 2)
+        if mover_win_delta > 0.0:
+            mover_win_delta = 0.0
+
+    win_loss = max(0.0, -mover_win_delta)
+
+    # 1. 开局理论步（且未出现离谱亏损或送杀）
+    if opening is not None and ply <= 24 and win_loss < 5.0 and not walked_into_mate:
+        return MoveCategory.BOOK, CommentaryTier.CONCISE, mover_win_delta, uniqueness_gap
+
+    # 2. 漏着 / 失误 / 不精准
     if win_loss >= 20.0 or walked_into_mate or missed_forced_mate:
         return MoveCategory.BLUNDER, CommentaryTier.CRITICAL, mover_win_delta, uniqueness_gap
 
@@ -187,15 +229,19 @@ def classify_move(
         )
         return MoveCategory.INACCURACY, tier, mover_win_delta, uniqueness_gap
 
-    # 4. 妙手 (!!) 与唯一解 (!)
-    if win_loss <= 2.0 and win_after_mover >= 45.0:
-        # 妙手：允许在攻王胜势中出现弃子绝杀（如 16. Qb8+!!），只需稀缺度达标
+    # 3. 妙手 (!!) 与唯一解 (!)：严格要求为引擎首选或实证未劣于 PV1 且稀缺度归属本着
+    if is_top_choice and win_loss <= 2.0 and win_after_mover >= 45.0:
         if is_sacrifice and uniqueness_gap >= 8.0 and (
             win_before_mover <= 94.0 or (eval_after.mate_white is not None and abs(eval_after.mate_white) <= 3)
         ):
             return MoveCategory.BRILLIANT, CommentaryTier.CRITICAL, mover_win_delta, uniqueness_gap
         if uniqueness_gap >= 12.0 and 18.0 <= win_before_mover <= 88.0:
             return MoveCategory.GREAT, CommentaryTier.CRITICAL, mover_win_delta, uniqueness_gap
+
+    # 4. 杀距明显拖慢（如 M4 -> M6）时仍属可行好棋（GOOD），不标为最佳（BEST）
+    mate_change = detect_mate_distance_change(mover, eval_before, eval_after)
+    if mate_change == "slower_mate" and not is_top_choice:
+        return MoveCategory.GOOD, CommentaryTier.CONCISE, mover_win_delta, uniqueness_gap
 
     # 5. 常规稳健步（区分首选 BEST 与稳健 GOOD）
     if is_top_choice or win_loss <= 0.8:

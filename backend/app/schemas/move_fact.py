@@ -58,6 +58,10 @@ class MoveIntentType(str, Enum):
     PAWN_BREAK_OR_SPACE = "pawn_break_or_space"         # 冲兵破阵 / 推进兵链挤压空间
     FAVORABLE_EXCHANGE = "favorable_exchange"           # 兑子简化 / 消除对手强子
     MANEUVER_REPOSITION = "maneuver_reposition"         # 调子改善位置（结合后续 PV 路线）
+    CHECK_EVASION = "check_evasion"                     # 应将（逃王/吃将军子/垫子）
+    PASSED_PAWN_ADVANCE = "passed_pawn_advance"         # 推进通路兵 / 升变赛跑
+    ENDGAME_KING_ACTIVITY = "endgame_king_activity"     # 残局王激活 / 抢占关键格
+    PROMOTION_THREAT = "promotion_threat"               # 兵升变 / 直接升变威胁
 
 
 class ArrowBrush(str, Enum):
@@ -73,6 +77,10 @@ class CandidateArrow(BaseModel):
     dest: str = Field(..., pattern="^[a-h][1-8]$")
     brush: ArrowBrush
     reason: str = Field(..., description="确定性几何含义说明")
+    branch_id: Literal["played_board", "punishment_line", "best_line", "continuation_line"] = "played_board"
+    anchor: Literal["after_move", "before_move"] = "after_move"
+    ply_offset: int = Field(0, ge=0, description="在对应分支中的半回合偏移，0 表示直接绑定锚点盘面")
+    relation: str = Field("", description="箭头关系类型（如 pv_punish / pv_best / mate / fork / intent）")
 
 
 class TacticalFact(BaseModel):
@@ -80,9 +88,12 @@ class TacticalFact(BaseModel):
     side: Literal["mover", "opponent"]
     triggered_in: Literal["played_board", "punishment_pv", "best_pv"]
     actor_square: Optional[str] = None
+    actor_squares: list[str] = Field(default_factory=list)
     target_squares: list[str] = Field(default_factory=list)
     ray_squares: list[str] = Field(default_factory=list)
-    see_gain_cp: Optional[int] = Field(None, description="静态交换评估净得失（厘兵）")
+    see_gain_cp: Optional[int] = Field(None, description="可复核的静态交换评估净得失（厘兵）")
+    salience_score: Optional[int] = Field(None, description="战术显著度排序分（不与 SEE 混用）")
+    is_forced: bool = True
     fact_summary: str = Field(..., description="确定性代码生成的精确事实短句")
 
 
@@ -100,7 +111,11 @@ class VariationBranch(BaseModel):
     moves_uci: list[str]
     moves_san: list[str]
     end_fen: str
-    material_diff_mover_cp: int = Field(..., description="分支结束时相对于起点的己方子力净变化")
+    material_diff_mover_cp: int = Field(..., description="分支结算时相对于走前的己方子力净变化（含实战着）")
+    material_diff_from_anchor_cp: Optional[int] = Field(None, description="分支结算时相对于锚点盘面的己方子力净变化")
+    is_material_settled: bool = Field(True, description="子力交换是否已跨过明显反吃完成结算")
+    end_termination: Optional[str] = Field(None, description="分支末端终局类型（如 checkmate/stalemate）")
+    end_winner: Optional[Literal["white", "black", "draw"]] = Field(None, description="分支末端真实胜者")
     summary: str = Field(..., description="分支关键事件摘要")
 
 
@@ -147,6 +162,14 @@ class MoveFact(BaseModel):
     # 防幻觉坐标白名单
     candidate_arrows: list[CandidateArrow] = Field(default_factory=list)
     referenced_squares: list[str] = Field(default_factory=list)
+
+    # 终局、重复局面与杀距元数据
+    termination_after: Optional[str] = None
+    winner_after: Optional[Literal["white", "black", "draw"]] = None
+    legal_moves_count_after: Optional[int] = None
+    repetition_count_after: Optional[int] = None
+    claimable_draw_after: Optional[str] = None
+    mate_distance_change: Optional[str] = None
 
     # 远期能力雷达图与棋手画像预留字段
     skill_tags: list[str] = Field(default_factory=list)

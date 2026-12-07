@@ -1,8 +1,11 @@
 """自适应软边界分段切块器与跨段确定性局势摘要头构建。"""
 from __future__ import annotations
 
+from typing import Optional
+
 import chess
 
+from app.engine.win_model import PositionEval
 from app.schemas.game import GameHeaders
 from app.schemas.move_fact import MoveCategory, MoveFact
 from app.symbolic.board_diff import material_balance_cp
@@ -57,18 +60,41 @@ def build_chunks(
 def build_symbolic_context_header(
     prior_facts: list[MoveFact],
     headers: GameHeaders,
+    *,
+    initial_board: Optional[chess.Board] = None,
+    initial_eval: Optional[PositionEval] = None,
 ) -> dict[str, object]:
     """
     为乱序插队生成的分段（或与前序 chunk_summary 共同使用）生成 100% 确定性的前情提要。
+    支持自定义 SetUp FEN：从真实起始盘面与初始评估计算子力差与胜率，不再写死标准起始局面。
     """
     if not prior_facts:
-        return {
-            "opening": headers.opening_name_zh or headers.opening_name_en or "标准起始局面",
+        is_standard_start = (
+            initial_board is None
+            or initial_board.fen().split(" ")[0] == chess.STARTING_BOARD_FEN
+        )
+        mat_white = (
+            material_balance_cp(initial_board, chess.WHITE)
+            if initial_board is not None
+            else 0
+        )
+        win_white = (
+            initial_eval.win_pct_white
+            if initial_eval is not None
+            else 50.0
+        )
+        default_opening = "标准起始局面" if is_standard_start else "自定义起始局面"
+        ctx: dict[str, object] = {
+            "opening": headers.opening_name_zh or headers.opening_name_en or default_opening,
             "eco": headers.eco or "",
             "prior_highlights": [],
-            "current_material_diff_white_cp": 0,
-            "current_win_pct_white": 50.0,
+            "current_material_diff_white_cp": mat_white,
+            "current_win_pct_white": win_white,
         }
+        if initial_board is not None and not is_standard_start:
+            ctx["starting_fullmove_number"] = initial_board.fullmove_number
+            ctx["starting_turn"] = "white" if initial_board.turn == chess.WHITE else "black"
+        return ctx
 
     last = prior_facts[-1]
     board = chess.Board(last.fen_after)

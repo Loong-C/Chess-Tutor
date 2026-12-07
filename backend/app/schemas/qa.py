@@ -55,4 +55,7 @@ class PositionAskResponse(BaseModel):
     variation_label: Optional[str] = None
     variation_anchor_fen: Optional[str] = None
     variation_moves: list[str] = Field(default_factory=list)
+    evaluated_sequence_san: list[str] = Field(default_factory=list)
+    sandbox_error_index: Optional[int] = None
+    sandbox_error_token: Optional[str] = None
     degraded_fallback: bool = False

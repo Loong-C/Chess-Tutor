@@ -18,7 +18,7 @@ import chess.pgn
 from app.director.chunker import build_chunks, build_symbolic_context_header
 from app.director.llm_client import LLMDirectorClient
 from app.engine.eco_book import get_eco_book
-from app.engine.stockfish_pool import StockfishPool, get_stockfish_pool
+from app.engine.stockfish_pool import StockfishPool, get_stockfish_pool, validate_chess_board
 from app.engine.win_model import PositionEval
 from app.repositories.game_repo import (
     CachedGameRecord,
@@ -117,18 +117,22 @@ def parse_pgn_mainline(
         raise ValueError("无法解析该 PGN 格式，请检查棋谱是否完整")
 
     board = game.board()
+    validate_chess_board(board, "起始盘面 FEN")
     moves = list(game.mainline_moves())
     if not moves:
         raise ValueError("棋谱中未包含任何有效着法")
     if len(moves) > 300:
         raise ValueError("单盘对局暂不支持超过 300 个半回合（150 回合）")
 
-    boards: list[chess.Board] = [board.copy(stack=False)]
+    # 保留完整着法栈（stack=True），确保三次可申请/五次自动重复和棋历史不丢失
+    boards: list[chess.Board] = [board.copy(stack=True)]
     sans: list[str] = []
     for mv in moves:
+        if not bool(mv) or mv == chess.Move.null() or not board.is_legal(mv):
+            raise ValueError(f"棋谱包含非法着法：{mv.uci()}")
         sans.append(board.san(mv))
         board.push(mv)
-        boards.append(board.copy(stack=False))
+        boards.append(board.copy(stack=True))
 
     eco_book = get_eco_book()
     openings, deepest_opening = eco_book.annotate_mainline(boards[1:])
@@ -152,7 +156,7 @@ def parse_pgn_mainline(
         plies.append(
             PlySnapshot(
                 ply=ply,
-                move_number=(ply + 1) // 2,
+                move_number=boards[idx].fullmove_number,
                 mover=mover,
                 san=sans[idx],
                 uci=mv.uci(),
@@ -261,7 +265,7 @@ class ReviewOrchestrator:
         items = [
             (
                 i,
-                session.boards[i].fen(),
+                session.boards[i],
                 (i > 0 and session.openings[i - 1] is not None),
             )
             for i in range(start_board_idx, end_board_idx + 1)
@@ -269,7 +273,7 @@ class ReviewOrchestrator:
         ]
         if not items:
             return
-        batch_evals = await self._pool.analyze_batch(items)
+        batch_evals = await self._pool.analyze_board_batch(items, has_history=True)
         session.evals.update(batch_evals)
 
     def _extract_facts_range(
@@ -303,7 +307,12 @@ class ReviewOrchestrator:
         chunk_facts = [session.facts[p] for p in range(start_ply, end_ply + 1)]
         prior_facts = [session.facts[p] for p in range(1, start_ply) if p in session.facts]
         prev_summary = session.chunk_summaries.get(chunk_id - 1)
-        symbolic_ctx = build_symbolic_context_header(prior_facts, session.headers)
+        symbolic_ctx = build_symbolic_context_header(
+            prior_facts,
+            session.headers,
+            initial_board=session.boards[0] if session.boards else None,
+            initial_eval=session.evals.get(0),
+        )
 
         output = await self._llm.generate_chunk(
             chunk_id=chunk_id,

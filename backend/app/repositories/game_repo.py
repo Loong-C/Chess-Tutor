@@ -22,7 +22,7 @@ from app.schemas.move_fact import MoveFact
 logger = logging.getLogger(__name__)
 
 # 升级解说提示词或语义提取算法时递增版本号，自动淘汰旧版缓存
-CACHE_SCHEMA_VERSION = "v4"
+CACHE_SCHEMA_VERSION = "v5"
 
 
 class CachedGameRecord(BaseModel):
